@@ -1439,7 +1439,17 @@ fn write_atom_expr(expr: &RustExpr, depth: usize, out: &mut String) {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{FnKind, RustExpr, RustFn, RustParam, RustType};
+    use super::{FnKind, RustExpr, RustFn, RustModule, RustParam, RustType};
+
+    #[test]
+    fn renders_an_empty_module_header() {
+        let module = RustModule {
+            uses_alloc: false,
+            data_defs: Vec::new(),
+            functions: Vec::new(),
+        };
+        assert_eq!(module.render(), "#![no_std]\n#![forbid(unsafe_code)]\n");
+    }
 
     #[test]
     fn nat_loop_does_not_clone_callable_accumulator() {

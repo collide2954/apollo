@@ -214,3 +214,49 @@ fn search(module: &CheckedModule, source: &str) -> Result<Vec<SearchHit>, ElabEr
     }
     Ok(hits)
 }
+
+#[cfg(test)]
+mod tests {
+    use apollo_elab::CheckedModule;
+    use apollo_kernel::{CofTerm, TermArena};
+
+    use super::Matcher;
+
+    #[test]
+    fn compares_child_counts_of_matching_heads() {
+        let mut arena = TermArena::new();
+        let nat = arena.nat();
+        let zero = arena.zero();
+        let d0 = arena.dim_zero();
+        let d1 = arena.dim_one();
+        let one = arena.hcom(nat, d0, d1, vec![(CofTerm::Top, zero)], zero);
+        let two = arena.hcom(
+            nat,
+            d0,
+            d1,
+            vec![(CofTerm::Top, zero), (CofTerm::Top, zero)],
+            zero,
+        );
+        let v0 = arena.var(apollo_kernel::Index(0));
+        let v1 = arena.var(apollo_kernel::Index(1));
+        let module = CheckedModule {
+            arena,
+            data_decls: Vec::new(),
+            decls: Vec::new(),
+        };
+        let mut matcher = Matcher {
+            module: &module,
+            left: Vec::new(),
+            right: Vec::new(),
+        };
+        assert!(matcher.unify(one, one, 0));
+        assert!(!matcher.unify(one, two, 0));
+        assert!(matcher.equal(one, 0, one, 0, 0));
+        assert!(!matcher.equal(one, 0, two, 0, 0));
+        assert!(!matcher.equal(v0, 0, v1, 1, 1));
+        assert!(!matcher.equal(v1, 1, v0, 0, 1));
+        assert!(!matcher.equal(v1, 1, v1, 2, 1));
+        assert!(matcher.equal(v1, 1, v1, 1, 1));
+        assert!(matcher.equal(v0, 3, v0, 5, 1));
+    }
+}

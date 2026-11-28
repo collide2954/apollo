@@ -270,6 +270,11 @@ fn summarizes_trust_and_normalizes_expressions() {
 
 const SEARCHABLE: &str = "enum Opt(0 A: Type 0) { None, Some(1 v: A) }
 struct Pt { 1 x: Nat }
+enum Box(0 A: Type 0) { Mk(1 v: A) }
+enum Two { L, R }
+fn unbox(1 b: Box(Nat)) -> Nat { match b { Box::Mk(v) => v } }
+theorem two_refl() -> Path(_ => Two, Two::L, Two::L) { <i> Two::L }
+theorem n_refl(0 n: Nat) -> Path(_ => Nat, n, n) { <i> n }
 fn add(1 a: Nat, ω b: Nat) -> Nat { match a { zero => b, succ(k, ih) => succ(ih) } }
 fn twice(ω n: Nat) -> Nat { add(n, n) }
 fn wrap(1 n: Nat) -> Opt(Nat) { Opt::Some(n) }
@@ -301,6 +306,22 @@ fn searches_declarations_by_loosely_matching_types() {
     assert_eq!(names("(_: Nat) -> (_: Bool) -> Bool"), Vec::<String>::new());
     assert_eq!(names("(_: Pt) -> Nat"), ["px"]);
     assert_eq!(names("(_: Opt(Nat)) -> Nat"), Vec::<String>::new());
+    assert_eq!(names("(_: Box(Nat)) -> Nat"), ["unbox"]);
+    assert_eq!(names("Path(_ => Two, Two::L, Two::L)"), ["two_refl"]);
+    assert_eq!(
+        names("Path(_ => Two, Two::L, Two::R)"),
+        Vec::<String>::new()
+    );
+    assert_eq!(names("(0 m: Nat) -> Path(_ => Nat, m, m)"), ["n_refl"]);
+    assert_eq!(names("(_: Opt(Nat)) -> Opt(Bool)"), Vec::<String>::new());
+    assert_eq!(
+        names("(_: (0 T: Type 0) -> (_: T) -> T) -> (0 T: Type 0) -> (_: T) -> T"),
+        ["idp"]
+    );
+    assert_eq!(
+        names("(0 S: Type 0) -> (0 T: Type 0) -> (_: S) -> (_: T) -> S"),
+        ["add", "konst"]
+    );
     assert_eq!(names("(_: (1 x: Nat) -> Nat) -> Nat"), ["apply0"]);
     assert_eq!(
         names("(_: (1 x: Nat) -> Path(_ => Nat, x, x)) -> Path(_ => Nat, zero, zero)"),
@@ -414,4 +435,17 @@ fn evicts_old_cache_entries_and_compacts_large_arenas() {
     assert_eq!(data_session.check(data_edit).reused(), 2);
     let renamed = format!("enum D {{ X }}\n{data_edit}");
     assert_eq!(data_session.check(&renamed).rechecked(), 1);
+}
+
+#[test]
+fn prefers_the_innermost_goal_at_an_offset() {
+    let src = "fn f(1 n: Nat) -> Nat { match n { zero => succ(?), succ(k, ih) => ih } }";
+    let analysis = analyze(src);
+    let goal = analysis.goal_at(at(src, "?)"));
+    assert!(matches!(
+        goal.map(|g| &g.origin),
+        Some(GoalOrigin::Hole(None))
+    ));
+    let arm = analysis.goal_at(at(src, "succ(?)"));
+    assert!(matches!(arm.map(|g| &g.origin), Some(GoalOrigin::Arm(n)) if n == "zero"));
 }

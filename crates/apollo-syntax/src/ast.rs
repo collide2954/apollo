@@ -36,6 +36,7 @@ pub struct VariantDecl {
     pub name: String,
     pub fields: Vec<Param>,
     pub path: Option<PathBoundaryAst>,
+    pub result: Option<Expr>,
     pub span: Span,
 }
 
@@ -44,6 +45,7 @@ pub struct DataDecl {
     pub kind: DataKind,
     pub name: String,
     pub params: Vec<Param>,
+    pub indices: Vec<Param>,
     pub level: Option<u32>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
@@ -243,7 +245,7 @@ pub enum ExprKind {
     Auto,
     Match {
         scrut: Box<Expr>,
-        motive: Option<(String, Box<Expr>)>,
+        motive: Option<(Vec<String>, Box<Expr>)>,
         arms: Vec<MatchArm>,
     },
     Ctor {

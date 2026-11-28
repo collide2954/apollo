@@ -1,4 +1,7 @@
 mod data;
+#[cfg(test)]
+mod indexed_tests;
+mod motive;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -39,6 +42,7 @@ pub struct CheckedData {
     pub kind: DataKind,
     pub name: String,
     pub param_names: Vec<String>,
+    pub index_count: usize,
     pub ctors: Vec<CheckedCtor>,
 }
 
@@ -202,11 +206,21 @@ struct LetParts<'a> {
     span: Span,
 }
 
+pub(crate) const META_BASE: u32 = u32::MAX / 2;
+const _: () = assert!(META_BASE > u32::MAX / 4);
+
+#[derive(Debug, Clone)]
+struct Reverted {
+    level: u32,
+    mult: Multiplicity,
+    ty: TermId,
+}
+
 struct DataMatchSpec<'a> {
     id: InductiveId,
-    params: &'a [Value],
-    motive_id: TermId,
-    motive_cl: &'a Closure,
+    args: &'a [Value],
+    motive: Option<&'a (Vec<String>, Box<Expr>)>,
+    expected: Option<&'a Value>,
     scrut_id: TermId,
     arms: &'a [MatchArm],
     span: Span,
@@ -217,11 +231,13 @@ pub(crate) struct Elaborator {
     pub(crate) ctx: Ctx,
     pub(crate) env: Vec<Value>,
     pub(crate) locals: Vec<String>,
+    pub(crate) local_mults: Vec<Multiplicity>,
     pub(crate) globals: HashMap<String, (TermId, TermId)>,
     pub(crate) data_map: HashMap<String, CheckedData>,
     pub(crate) data_decls: Vec<CheckedData>,
     pub(crate) pending_inductive: Option<(InductiveId, Vec<apollo_kernel::CtorDecl>)>,
     pub(crate) decl_name: String,
+    pub(crate) next_meta: u32,
 }
 
 impl Elaborator {
@@ -231,18 +247,25 @@ impl Elaborator {
             ctx: Ctx::new(),
             env: Vec::new(),
             locals: Vec::new(),
+            local_mults: Vec::new(),
             globals: HashMap::new(),
             data_map: HashMap::new(),
             data_decls: Vec::new(),
             pending_inductive: None,
             decl_name: String::new(),
+            next_meta: META_BASE,
         }
     }
 
     pub(crate) fn push_var(&mut self, name: String, ty: Value) -> Value {
+        self.push_local(name, ty, Multiplicity::Many)
+    }
+
+    pub(crate) fn push_local(&mut self, name: String, ty: Value, mult: Multiplicity) -> Value {
         let var = self.ctx.push(ty);
         self.env.push(var.clone());
         self.locals.push(name);
+        self.local_mults.push(mult);
         var
     }
 
@@ -250,6 +273,7 @@ impl Elaborator {
         let dim = self.ctx.push_dim();
         self.env.push(dim.clone());
         self.locals.push(name);
+        self.local_mults.push(Multiplicity::Zero);
         dim
     }
 
@@ -257,6 +281,7 @@ impl Elaborator {
         self.ctx.pop();
         let _ = self.env.pop();
         let _ = self.locals.pop();
+        let _ = self.local_mults.pop();
     }
 
     fn check_decl(&mut self, decl: &Decl) -> Result<CheckedDecl, ElabError> {
@@ -273,7 +298,7 @@ impl Elaborator {
         for param in &decl.params {
             let ty_id = self.elab_expr(&param.ty, None)?;
             let ty_val = self.eval_in_ctx(ty_id, param.span)?;
-            let _ = self.push_var(param.name.clone(), ty_val);
+            let _ = self.push_local(param.name.clone(), ty_val, to_mult(param.mult));
             param_tys.push(ty_id);
             param_mults.push(to_mult(param.mult));
         }
@@ -626,7 +651,7 @@ impl Elaborator {
                 }
                 _ => (Value::Universe(Level::zero()), None),
             };
-            let _ = self.push_var(name.clone(), dom_ty);
+            let _ = self.push_local(name.clone(), dom_ty, to_mult(*mult));
             mults.push(to_mult(*mult));
             current_expected = next_expected;
         }
@@ -790,7 +815,7 @@ impl Elaborator {
         let ty_id = self.elab_expr(parts.ty, None)?;
         let ty_val = self.eval_in_ctx(ty_id, parts.ty.span)?;
         let val_id = self.elab_expr(parts.value, Some(&ty_val))?;
-        let _ = self.push_var(parts.name.to_owned(), ty_val);
+        let _ = self.push_local(parts.name.to_owned(), ty_val, to_mult(parts.mult));
         let body_res = self.elab_expr(parts.body, Some(exp_val));
         let cod_res = quote(&mut self.arena, self.ctx.depth(), exp_val);
         self.pop_binding();
@@ -807,6 +832,14 @@ impl Elaborator {
         Ok(self.arena.app(ann_id, val_id))
     }
 
+    pub(crate) fn eval_error(&self, err: apollo_kernel::EvalError, span: Span) -> ElabError {
+        ElabError::Type {
+            decl: self.decl_name.clone(),
+            err: TypeError::Eval(err),
+            span,
+        }
+    }
+
     pub(crate) fn eval_in_ctx(&self, term_id: TermId, span: Span) -> Result<Value, ElabError> {
         eval(&self.arena, &self.env, term_id).map_err(|err| ElabError::Type {
             decl: self.decl_name.clone(),
@@ -818,7 +851,7 @@ impl Elaborator {
     fn elab_match(
         &mut self,
         scrut: &Expr,
-        motive: Option<&(String, Box<Expr>)>,
+        motive: Option<&(Vec<String>, Box<Expr>)>,
         arms: &[MatchArm],
         expected: Option<&Value>,
         span: Span,
@@ -830,8 +863,25 @@ impl Elaborator {
                 err,
                 span: scrut.span,
             })?;
+        if let Value::Data { id, params } = &scrut_ty {
+            return self.elab_data_match(&DataMatchSpec {
+                id: *id,
+                args: params,
+                motive,
+                expected,
+                scrut_id,
+                arms,
+                span,
+            });
+        }
 
-        let (motive_id, motive_cl) = if let Some((name, motive_expr)) = motive {
+        let (motive_id, motive_cl) = if let Some((names, motive_expr)) = motive {
+            let [name] = names.as_slice() else {
+                return Err(ElabError::InvalidMatch {
+                    message: format!("motive needs 1 binder, got {}", names.len()),
+                    span,
+                });
+            };
             let _ = self.push_var(name.clone(), scrut_ty.clone());
             let m_res = self.elab_expr(motive_expr, None);
             self.pop_binding();
@@ -859,15 +909,6 @@ impl Elaborator {
             Value::Unit => self.elab_unit_match(motive_id, &motive_cl, scrut_id, arms, span),
             Value::Bool => self.elab_bool_match(motive_id, &motive_cl, scrut_id, arms, span),
             Value::Nat => self.elab_nat_match(motive_id, &motive_cl, scrut_id, arms, span),
-            Value::Data { id, params } => self.elab_data_match(&DataMatchSpec {
-                id,
-                params: &params,
-                motive_id,
-                motive_cl: &motive_cl,
-                scrut_id,
-                arms,
-                span,
-            }),
             _ => Err(ElabError::InvalidMatch {
                 message: "scrutinee must have an inductive type".to_owned(),
                 span: scrut.span,

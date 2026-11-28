@@ -183,19 +183,43 @@ impl<'a> Parser<'a> {
     fn parse_opt_universe_ann(&mut self) -> Result<Option<u32>, ParseError> {
         if self.check(&TokenKind::Colon) {
             let _ = self.advance();
-            let _ = self.expect(&TokenKind::TypeKw, "'Type'")?;
-            let (lvl, _) = self.expect_int("universe level")?;
-            Ok(Some(lvl))
+            self.parse_universe_level().map(Some)
         } else {
             Ok(None)
         }
+    }
+
+    fn parse_universe_level(&mut self) -> Result<u32, ParseError> {
+        let _ = self.expect(&TokenKind::TypeKw, "'Type'")?;
+        let (lvl, _) = self.expect_int("universe level")?;
+        Ok(lvl)
+    }
+
+    fn parse_opt_enum_sig(&mut self) -> Result<(Vec<Param>, Option<u32>), ParseError> {
+        if !self.check(&TokenKind::Colon) {
+            return Ok((Vec::new(), None));
+        }
+        let _ = self.advance();
+        if !self.check(&TokenKind::LParen) {
+            return self
+                .parse_universe_level()
+                .map(|lvl| (Vec::new(), Some(lvl)));
+        }
+        let indices = self.parse_opt_data_params()?;
+        let level = if self.check(&TokenKind::Arrow) {
+            let _ = self.advance();
+            Some(self.parse_universe_level()?)
+        } else {
+            None
+        };
+        Ok((indices, level))
     }
 
     fn parse_enum(&mut self) -> Result<DataDecl, ParseError> {
         let start = self.expect(&TokenKind::Enum, "'enum'")?;
         let (name, _) = self.expect_ident("enum name")?;
         let params = self.parse_opt_data_params()?;
-        let level = self.parse_opt_universe_ann()?;
+        let (indices, level) = self.parse_opt_enum_sig()?;
         let _ = self.expect(&TokenKind::LBrace, "'{'")?;
         let mut variants = Vec::new();
         while !self.check(&TokenKind::RBrace) {
@@ -211,6 +235,7 @@ impl<'a> Parser<'a> {
             kind: DataKind::Enum,
             name,
             params,
+            indices,
             level,
             variants,
             span: start.merge(end),
@@ -259,10 +284,19 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let result = if self.check(&TokenKind::Colon) {
+            let _ = self.advance();
+            let ty = self.parse_expr_no_struct()?;
+            vend = ty.span;
+            Some(ty)
+        } else {
+            None
+        };
         Ok(VariantDecl {
             name: vname,
             fields,
             path,
+            result,
             span: vstart.merge(vend),
         })
     }
@@ -288,11 +322,13 @@ impl<'a> Parser<'a> {
             kind: DataKind::Struct,
             name: name.clone(),
             params,
+            indices: Vec::new(),
             level,
             variants: vec![VariantDecl {
                 name,
                 fields,
                 path: None,
+                result: None,
                 span,
             }],
             span,
@@ -1011,10 +1047,14 @@ impl<'a> Parser<'a> {
         let motive = if self.check(&TokenKind::As) {
             let _ = self.advance();
             let _ = self.expect(&TokenKind::Pipe, "'|'")?;
-            let (name, _) = self.expect_ident("motive binder")?;
+            let mut names = vec![self.expect_ident("motive binder")?.0];
+            while self.check(&TokenKind::Comma) {
+                let _ = self.advance();
+                names.push(self.expect_ident("motive binder")?.0);
+            }
             let _ = self.expect(&TokenKind::Pipe, "'|'")?;
             let motive_ty = self.parse_expr_no_struct()?;
-            Some((name, Box::new(motive_ty)))
+            Some((names, Box::new(motive_ty)))
         } else {
             None
         };
@@ -1315,6 +1355,65 @@ mod tests {
                 assert_eq!(d.name, "sym");
             }
         }
+    }
+
+    #[test]
+    fn parses_indexed_enums_variant_results_and_multi_binder_motives() {
+        let src = "
+            enum Vec(0 A: Type 0) : (0 n: Nat) {
+                Nil : Vec(A, zero),
+                Cons(0 m: Nat, 1 head: A, 1 tail: Vec(A, m)) : Vec(A, succ(m)),
+            }
+            enum Fin : (0 n: Nat) -> Type 1 { Top(0 k: Nat) : Fin(succ(k)) }
+            enum Big : Type 2 { Mk }
+            struct Boxed : Type 3 { 1 x: Nat }
+            struct Plain { 1 x: Nat }
+        ";
+        let module = parse_module(src);
+        assert!(module.is_ok(), "{:?}", module.err());
+        let Ok(m) = module else {
+            return;
+        };
+        let shapes: Vec<_> = m
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ModuleItem::Data(d) => Some((
+                    d.params.len(),
+                    d.indices.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+                    d.level,
+                    d.variants
+                        .iter()
+                        .map(|v| v.result.is_some())
+                        .collect::<Vec<_>>(),
+                )),
+                ModuleItem::Decl(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                (1, vec!["n".to_owned()], None, vec![true, true]),
+                (0, vec!["n".to_owned()], Some(1), vec![true]),
+                (0, Vec::new(), Some(2), vec![false]),
+                (0, Vec::new(), Some(3), vec![false]),
+                (0, Vec::new(), None, vec![false]),
+            ]
+        );
+        if let Some(ModuleItem::Data(d)) = m.items.first() {
+            assert_eq!(
+                d.variants[1].span.end,
+                d.variants[1].result.as_ref().map_or(0, |r| r.span.end)
+            );
+        }
+
+        let matched = parse_expr("match v as |k, w| Vec(A, k) { Vec::Nil => v }");
+        assert!(matches!(
+            matched.map(|e| e.kind),
+            Ok(ExprKind::Match { motive: Some((names, _)), .. }) if names == ["k", "w"]
+        ));
+        assert!(parse_module("enum Bad : (0 n: Nat) -> Nat { Mk }").is_err());
+        assert!(parse_module("enum Bad : Nat { Mk }").is_err());
     }
 
     #[test]

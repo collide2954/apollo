@@ -265,6 +265,7 @@ pub enum ExprKind {
     },
     Auto,
     Hole(Option<String>),
+    Block(Box<Expr>),
     Match {
         scrut: Box<Expr>,
         motive: Option<(Vec<Ident>, Box<Expr>)>,

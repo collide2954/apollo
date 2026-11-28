@@ -13,6 +13,14 @@ impl Span {
     }
 
     #[must_use]
+    pub const fn shifted(self, delta: isize) -> Self {
+        Self {
+            start: self.start.saturating_add_signed(delta),
+            end: self.end.saturating_add_signed(delta),
+        }
+    }
+
+    #[must_use]
     pub fn merge(self, other: Self) -> Self {
         Self {
             start: self.start.min(other.start),
@@ -62,6 +70,13 @@ mod tests {
         let right = Span::new(7, 12);
         assert_eq!(left.merge(right), Span::new(2, 12));
         assert_eq!(right.merge(left), Span::new(2, 12));
+    }
+
+    #[test]
+    fn shifts_spans_and_saturates_at_zero() {
+        assert_eq!(Span::new(2, 5).shifted(3), Span::new(5, 8));
+        assert_eq!(Span::new(4, 9).shifted(-4), Span::new(0, 5));
+        assert_eq!(Span::new(1, 2).shifted(-5), Span::new(0, 0));
     }
 
     #[test]

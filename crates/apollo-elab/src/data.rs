@@ -10,13 +10,14 @@ use apollo_syntax::{
 };
 
 use crate::{
-    CheckedCtor, CheckedData, CheckedField, DataMatchSpec, ElabError, Elaborator, META_BASE,
-    Reverted, to_mult,
+    ArmStatus, ArmTrace, CheckedCtor, CheckedData, CheckedField, DataMatchSpec, ElabError,
+    Elaborator, GoalOrigin, META_BASE, MatchTrace, Reverted, to_mult,
 };
 
 struct DataBranchSpec<'a> {
     id: InductiveId,
     c_idx: usize,
+    ctor_name: &'a str,
     params: &'a [Value],
     motive_cl: &'a MultiClosure,
     binders: &'a [Ident],
@@ -46,6 +47,10 @@ fn motive_at(
 }
 
 impl Elaborator {
+    pub(crate) fn data_info(&self, id: InductiveId) -> Option<CheckedData> {
+        self.data_decls.iter().find(|d| d.id == id).cloned()
+    }
+
     pub(crate) fn check_data_decl(&mut self, data: &DataDecl) -> Result<CheckedData, ElabError> {
         if self.globals.contains_key(&data.name) || self.data_map.contains_key(&data.name) {
             return Err(ElabError::DuplicateDecl {
@@ -63,10 +68,15 @@ impl Elaborator {
             param_names: data.params.iter().map(|p| p.name.name.clone()).collect(),
             index_count: data.indices.len(),
             ctors: Vec::new(),
+            span: data.span,
+            name_span: data.name_span,
         };
         let _ = self.data_map.insert(data.name.clone(), placeholder_info);
 
-        let (kernel_decl, mut checked_ctors) = match self.build_inductive_decl(data, self_id) {
+        let built = self
+            .build_inductive_decl(data, self_id)
+            .and_then(|pair| self.check_holes().map(|()| pair));
+        let (kernel_decl, mut checked_ctors) = match built {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = self.data_map.remove(&data.name);
@@ -101,6 +111,8 @@ impl Elaborator {
             param_names: data.params.iter().map(|p| p.name.name.clone()).collect(),
             index_count: data.indices.len(),
             ctors: checked_ctors,
+            span: data.span,
+            name_span: data.name_span,
         };
         let _ = self.data_map.insert(data.name.clone(), checked.clone());
         self.data_decls.push(checked.clone());
@@ -300,6 +312,8 @@ impl Elaborator {
                 name: variant.name.clone(),
                 fields: checked_fields,
                 is_path: variant.path.is_some(),
+                span: variant.span,
+                name_span: variant.name_span,
             });
         }
 
@@ -556,7 +570,7 @@ impl Elaborator {
                 span,
             });
         };
-        let Some(info) = self.data_decls.get(id.raw() as usize).cloned() else {
+        let Some(info) = self.data_info(id) else {
             return Err(ElabError::InvalidData {
                 message: format!("unknown data type {id}"),
                 span,
@@ -730,11 +744,59 @@ impl Elaborator {
         Ok(())
     }
 
+    fn record_patterns(&mut self, info: &CheckedData, arms: &[MatchArm]) {
+        for arm in arms {
+            match &arm.pat {
+                Pattern::Ctor {
+                    ctor_name,
+                    name_span,
+                    ..
+                } => self.record_ctor(&info.name, ctor_name, *name_span),
+                Pattern::Struct { name_span, .. } => self.record_data(&info.name, *name_span),
+                _ => {}
+            }
+        }
+    }
+
+    fn trace_data_match(
+        &mut self,
+        spec: &DataMatchSpec<'_>,
+        index_count: usize,
+        arms: Vec<ArmTrace>,
+        motive_id: TermId,
+        reverted: &[Reverted],
+    ) {
+        let binder_names: Vec<String> = spec.motive.map_or_else(
+            || {
+                (0..index_count)
+                    .map(|i| format!("k{i}"))
+                    .chain(std::iter::once("x".to_owned()))
+                    .collect()
+            },
+            |(names, _)| names.iter().map(|n| n.name.clone()).collect(),
+        );
+        let mut names = self.locals.clone();
+        names.extend(binder_names.iter().cloned());
+        let body = self.printer().show(motive_id, &names);
+        let trace = MatchTrace {
+            span: spec.span,
+            scrutinee: self.show_term(spec.scrut_id),
+            motive: format!("|{}| {body}", binder_names.join(", ")),
+            explicit: spec.motive.is_some(),
+            generalized: reverted
+                .iter()
+                .map(|r| self.locals[r.level as usize].clone())
+                .collect(),
+            arms,
+        };
+        self.facts.matches.push(trace);
+    }
+
     pub(crate) fn elab_data_match(
         &mut self,
         spec: &DataMatchSpec<'_>,
     ) -> Result<TermId, ElabError> {
-        let Some(info) = self.data_decls.get(spec.id.raw() as usize).cloned() else {
+        let Some(info) = self.data_info(spec.id) else {
             return Err(ElabError::InvalidMatch {
                 message: format!("unknown data type {}", spec.id),
                 span: spec.span,
@@ -760,6 +822,11 @@ impl Elaborator {
             })
             .collect();
         let mapped = map_arms(&info, spec.arms)?;
+        if self.recording {
+            self.record_patterns(&info, spec.arms);
+            let arms = arm_traces(&info, &mapped, &absurd);
+            self.trace_data_match(spec, decl.indices.len(), arms, motive_id, &reverted);
+        }
 
         let depth = self.ctx.depth();
         let mut param_ids = Vec::with_capacity(params.len());
@@ -771,7 +838,7 @@ impl Elaborator {
 
         let mut branch_ids = Vec::with_capacity(info.ctors.len());
         for (c_idx, entry) in mapped.into_iter().enumerate() {
-            let Some((binders, body_expr)) = entry else {
+            let Some((binders, arm)) = entry else {
                 if let Some(mults) = &absurd[c_idx] {
                     let mut body = self.arena.tt();
                     for &mult in mults.iter().rev() {
@@ -791,11 +858,12 @@ impl Elaborator {
             let branch_id = self.elab_data_branch(&DataBranchSpec {
                 id: spec.id,
                 c_idx,
+                ctor_name: &info.ctors[c_idx].name,
                 params,
                 motive_cl: &motive_cl,
                 binders: &binders,
                 reverted: &reverted,
-                body_expr,
+                body_expr: &arm.body,
                 span: spec.span,
             })?;
             branch_ids.push(branch_id);
@@ -808,6 +876,32 @@ impl Elaborator {
             result = self.arena.app(result, arg);
         }
         Ok(result)
+    }
+
+    fn rebind_reverted(
+        &mut self,
+        branch_ty: &mut Value,
+        reverted: &[Reverted],
+        span: Span,
+    ) -> Result<Vec<Multiplicity>, ElabError> {
+        let mut rebound = Vec::with_capacity(reverted.len());
+        for local in reverted {
+            let Value::Pi {
+                mult,
+                domain,
+                codomain,
+            } = branch_ty.clone()
+            else {
+                break;
+            };
+            let name = self.locals[local.level as usize].clone();
+            let var = self.push_local(name, (*domain).clone(), mult);
+            *branch_ty = codomain
+                .apply(&self.arena, var)
+                .map_err(|err| self.eval_error(err, span))?;
+            rebound.push(mult);
+        }
+        Ok(rebound)
     }
 
     fn elab_data_branch(&mut self, spec: &DataBranchSpec<'_>) -> Result<TermId, ElabError> {
@@ -838,6 +932,7 @@ impl Elaborator {
         }
 
         let param_count = spec.params.len();
+        let first = self.ctx.depth();
         let mut field_env = spec.params.to_vec();
         let mut field_vars = Vec::with_capacity(f_count);
         let mut field_tys = Vec::with_capacity(f_count);
@@ -887,24 +982,18 @@ impl Elaborator {
         };
         let mut branch_ty = motive_at(&self.arena, spec.motive_cl, &ctor_indices, ctor_val)
             .map_err(|err| self.eval_error(err, spec.span))?;
-        let mut rebound = Vec::with_capacity(spec.reverted.len());
-        for local in spec.reverted {
-            let Value::Pi {
-                mult,
-                domain,
-                codomain,
-            } = branch_ty.clone()
-            else {
-                break;
-            };
-            let name = self.locals[local.level as usize].clone();
-            let var = self.push_local(name, (*domain).clone(), mult);
-            branch_ty = codomain
-                .apply(&self.arena, var)
-                .map_err(|err| self.eval_error(err, spec.span))?;
-            rebound.push(mult);
-        }
+        let rebound = self.rebind_reverted(&mut branch_ty, spec.reverted, spec.span)?;
+
+        self.record_goal(
+            spec.body_expr.span,
+            GoalOrigin::Arm(spec.ctor_name.to_owned()),
+            Some(&branch_ty),
+            None,
+        );
         let body_res = self.elab_expr(spec.body_expr, Some(&branch_ty));
+        if let Ok(body_id) = body_res {
+            self.record_usages(first, body_id, Some(&branch_ty));
+        }
         for _ in 0..(f_count + r_count + p_extra + rebound.len()) {
             self.pop_binding();
         }
@@ -1038,14 +1127,18 @@ impl Elaborator {
         let depth = self.ctx.depth();
         let mut ids = Vec::with_capacity(arg_ids.len() + 1);
         for ((arg, meta), expr) in arg_ids.into_iter().zip(&metas).zip(spec.field_exprs) {
-            let id = match arg {
-                Some(id) => id,
-                None => quote(&mut self.arena, depth, &resolve(meta, &solved)).map_err(|_| {
-                    ElabError::InvalidData {
+            let id = if let Some(id) = arg {
+                id
+            } else {
+                let value = resolve(meta, &solved);
+                let id =
+                    quote(&mut self.arena, depth, &value).map_err(|_| ElabError::InvalidData {
                         message: "cannot infer the value of '_'".to_owned(),
                         span: expr.span,
-                    }
-                })?,
+                    })?;
+                let solution = Some(self.show_term(id));
+                self.record_goal(expr.span, GoalOrigin::Inferred, None, solution);
+                id
             };
             ids.push(id);
         }
@@ -1102,7 +1195,29 @@ fn solve(pattern: &Value, actual: &Value, solved: &mut HashMap<u32, Value>) {
     }
 }
 
-type MappedArm<'a> = Option<(Vec<Ident>, &'a Expr)>;
+fn arm_traces(
+    info: &CheckedData,
+    mapped: &[MappedArm<'_>],
+    absurd: &[Option<Vec<Multiplicity>>],
+) -> Vec<ArmTrace> {
+    mapped
+        .iter()
+        .zip(absurd)
+        .zip(&info.ctors)
+        .map(|((entry, absurd), ctor)| ArmTrace {
+            ctor: ctor.name.clone(),
+            span: entry.as_ref().map(|(_, arm)| arm.span),
+            status: match (entry, absurd) {
+                (Some(_), Some(_)) => ArmStatus::Absurd,
+                (Some(_), None) => ArmStatus::Written,
+                (None, Some(_)) => ArmStatus::Omitted,
+                (None, None) => ArmStatus::Missing,
+            },
+        })
+        .collect()
+}
+
+type MappedArm<'a> = Option<(Vec<Ident>, &'a MatchArm)>;
 
 fn map_arms<'a>(info: &CheckedData, arms: &'a [MatchArm]) -> Result<Vec<MappedArm<'a>>, ElabError> {
     let mut mapped: Vec<MappedArm<'a>> = vec![None; info.ctors.len()];
@@ -1149,7 +1264,7 @@ fn map_arms<'a>(info: &CheckedData, arms: &'a [MatchArm]) -> Result<Vec<MappedAr
                 span: arm.span,
             });
         }
-        mapped[ctor_idx] = Some((binders, &arm.body));
+        mapped[ctor_idx] = Some((binders, arm));
     }
     Ok(mapped)
 }

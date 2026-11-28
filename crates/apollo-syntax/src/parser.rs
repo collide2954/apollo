@@ -788,7 +788,10 @@ impl<'a> Parser<'a> {
             TokenKind::Hole(name) => Ok(self.single_token_expr(ExprKind::Hole(name), token.span)),
             TokenKind::Succ => self.parse_succ(),
             TokenKind::Match => self.parse_match(),
-            TokenKind::LBrace => self.parse_block().map(|(expr, _)| expr),
+            TokenKind::LBrace => self.parse_block().map(|(inner, span)| Expr {
+                kind: ExprKind::Block(Box::new(inner)),
+                span,
+            }),
             TokenKind::LParen => self.parse_paren_expr(),
             _ => Err(ParseError::UnexpectedToken {
                 expected: "expression".to_owned(),
@@ -1439,7 +1442,9 @@ mod tests {
         let expr = parse_expr("{ let 1 y: A = (x : A); f(y.0, y.1) }");
         assert!(expr.is_ok());
         if let Ok(e) = expr {
-            assert!(matches!(e.kind, ExprKind::Let { .. }));
+            assert!(
+                matches!(e.kind, ExprKind::Block(inner) if matches!(inner.kind, ExprKind::Let { .. }))
+            );
         }
 
         let interval = parse_expr("I");
@@ -1701,7 +1706,10 @@ mod tests {
         };
         assert_eq!(text(decl.name_span), "f");
         assert!(text(decl.span).starts_with("fn f") && text(decl.span).ends_with("?goal } }"));
-        assert_eq!(parse_expr("{ x }").map(|e| e.span), Ok(Span::new(2, 3)));
+        assert!(
+            matches!(parse_expr("{ x }"), Ok(crate::Expr { kind: ExprKind::Block(inner), span })
+            if span == Span::new(0, 5) && inner.span == Span::new(2, 3))
+        );
         assert_eq!(text(decl.params[0].name.span), "x");
         let ExprKind::Let { name, body, .. } = &decl.body.kind else {
             return;

@@ -1,7 +1,23 @@
 mod data;
+mod facts;
 #[cfg(test)]
 mod indexed_tests;
 mod motive;
+mod pretty;
+mod record;
+mod report;
+#[cfg(test)]
+mod tooling_tests;
+
+pub use facts::{
+    ArmStatus, ArmTrace, BinderUsage, Facts, Goal, GoalLocal, GoalOrigin, MatchTrace, Resolution,
+    Target, TypeAt,
+};
+pub use pretty::{TermChild, TermNode, pretty_decl_type, pretty_term, term_node};
+pub use report::{
+    CheckReport, Checked, Checker, DepState, Elaborated, ItemKind, ItemReport, check_source_all,
+    elaborate_in,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -13,8 +29,8 @@ use apollo_kernel::{
     check_closed, infer,
 };
 use apollo_syntax::{
-    CofExpr, DataKind, Decl, DeclKind, Expr, ExprKind, Ident, MatchArm, ModuleItem, MultAst,
-    ParseError, Pattern, Span, line_col, parse_module,
+    CofExpr, DataKind, Decl, DeclKind, Expr, ExprKind, Ident, MatchArm, MultAst, ParseError,
+    Pattern, Span, line_col, parse_module,
 };
 
 #[must_use]
@@ -34,6 +50,8 @@ pub struct CheckedCtor {
     pub name: String,
     pub fields: Vec<CheckedField>,
     pub is_path: bool,
+    pub span: Span,
+    pub name_span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +62,8 @@ pub struct CheckedData {
     pub param_names: Vec<String>,
     pub index_count: usize,
     pub ctors: Vec<CheckedCtor>,
+    pub span: Span,
+    pub name_span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +73,8 @@ pub struct CheckedDecl {
     pub param_names: Vec<String>,
     pub ty: TermId,
     pub body: TermId,
+    pub span: Span,
+    pub name_span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +130,10 @@ pub enum ElabError {
         count: usize,
         span: Span,
     },
+    DependsOnFailed {
+        name: String,
+        span: Span,
+    },
 }
 
 impl From<ParseError> for ElabError {
@@ -130,8 +156,29 @@ impl ElabError {
             | Self::Type { span, .. }
             | Self::AutoUnsupported { span, .. }
             | Self::AutoFailed { span, .. }
-            | Self::UnfilledHoles { span, .. } => *span,
+            | Self::UnfilledHoles { span, .. }
+            | Self::DependsOnFailed { span, .. } => *span,
         }
+    }
+
+    #[must_use]
+    pub fn shifted(&self, delta: isize) -> Self {
+        let mut out = self.clone();
+        match &mut out {
+            Self::Parse(_) => {}
+            Self::DuplicateDecl { span, .. }
+            | Self::UnknownName { span, .. }
+            | Self::ExpectedPath { span }
+            | Self::UnsupportedUnannotatedLet { span }
+            | Self::InvalidMatch { span, .. }
+            | Self::InvalidData { span, .. }
+            | Self::Type { span, .. }
+            | Self::AutoUnsupported { span, .. }
+            | Self::AutoFailed { span, .. }
+            | Self::UnfilledHoles { span, .. }
+            | Self::DependsOnFailed { span, .. } => *span = span.shifted(delta),
+        }
+        out
     }
 
     #[must_use]
@@ -157,6 +204,9 @@ impl fmt::Display for ElabError {
             Self::InvalidData { message, .. } => write!(f, "invalid data declaration: {message}"),
             Self::Type { decl, err, .. } => write!(f, "in '{decl}': {err}"),
             Self::AutoUnsupported { message, .. } => write!(f, "auto: {message}"),
+            Self::DependsOnFailed { name, .. } => {
+                write!(f, "depends on failed declaration '{name}'")
+            }
             Self::UnfilledHoles { decl, count, .. } => {
                 let noun = if *count == 1 { "hole" } else { "holes" };
                 write!(f, "'{decl}' has {count} unfilled {noun}")
@@ -179,23 +229,25 @@ impl std::error::Error for ElabError {}
 
 pub fn check_source(source: &str) -> Result<CheckedModule, ElabError> {
     let module = parse_module(source)?;
-    let mut elab = Elaborator::new();
-    let mut checked = Vec::new();
+    let mut checker = Checker::new();
     for item in &module.items {
-        match item {
-            ModuleItem::Data(data) => {
-                let _ = elab.check_data_decl(data)?;
-            }
-            ModuleItem::Decl(decl) => {
-                checked.push(elab.check_decl(decl)?);
-            }
+        if let Some(err) = checker.check_item(item).error {
+            return Err(err);
         }
     }
-    Ok(CheckedModule {
-        arena: elab.arena,
-        data_decls: elab.data_decls,
-        decls: checked,
-    })
+    Ok(checker.finish())
+}
+
+fn pattern_label(pat: &Pattern) -> String {
+    match pat {
+        Pattern::Unit(_) => "()".to_owned(),
+        Pattern::True(_) => "true".to_owned(),
+        Pattern::False(_) => "false".to_owned(),
+        Pattern::Zero(_) => "zero".to_owned(),
+        Pattern::Succ { .. } => "succ".to_owned(),
+        Pattern::Ctor { ctor_name, .. } => ctor_name.clone(),
+        Pattern::Struct { type_name, .. } => type_name.clone(),
+    }
 }
 
 pub(crate) const fn to_mult(mult: MultAst) -> Multiplicity {
@@ -214,6 +266,12 @@ struct LetParts<'a> {
     value: &'a Expr,
     body: &'a Expr,
     span: Span,
+}
+
+struct Printer<'a> {
+    arena: &'a TermArena,
+    data: &'a [CheckedData],
+    globals: &'a HashMap<(TermId, TermId), String>,
 }
 
 pub(crate) const META_BASE: u32 = u32::MAX / 2;
@@ -249,12 +307,17 @@ pub(crate) struct Elaborator {
     pub(crate) pending_inductive: Option<(InductiveId, Vec<apollo_kernel::CtorDecl>)>,
     pub(crate) decl_name: String,
     pub(crate) next_meta: u32,
+    pub(crate) recording: bool,
+    pub(crate) facts: Facts,
+    pub(crate) holes: Vec<Span>,
+    pub(crate) deps: Vec<String>,
+    pub(crate) global_terms: HashMap<(TermId, TermId), String>,
 }
 
 impl Elaborator {
-    fn new() -> Self {
+    pub(crate) fn with_arena(arena: TermArena) -> Self {
         Self {
-            arena: TermArena::new(),
+            arena,
             ctx: Ctx::new(),
             env: Vec::new(),
             locals: Vec::new(),
@@ -266,6 +329,11 @@ impl Elaborator {
             pending_inductive: None,
             decl_name: String::new(),
             next_meta: META_BASE,
+            recording: false,
+            facts: Facts::default(),
+            holes: Vec::new(),
+            deps: Vec::new(),
+            global_terms: HashMap::new(),
         }
     }
 
@@ -323,6 +391,7 @@ impl Elaborator {
             });
         }
         self.decl_name.clone_from(&decl.name);
+        let base = self.ctx.depth();
 
         let mut param_tys = Vec::with_capacity(decl.params.len());
         let mut param_mults = Vec::with_capacity(decl.params.len());
@@ -337,6 +406,9 @@ impl Elaborator {
         let ret_ty_id = self.elab_expr(&decl.ret_ty, None)?;
         let ret_ty_val = self.eval_in_ctx(ret_ty_id, decl.ret_ty.span)?;
         let body_res = self.elab_expr(&decl.body, Some(&ret_ty_val));
+        if let Ok(body) = body_res {
+            self.record_usages(base, body, Some(&ret_ty_val));
+        }
 
         for _ in &decl.params {
             self.pop_binding();
@@ -349,6 +421,7 @@ impl Elaborator {
             body_id = self.arena.lam(mult, body_id);
         }
 
+        self.check_holes()?;
         check_closed(&self.arena, body_id, ty_id).map_err(|err| ElabError::Type {
             decl: decl.name.clone(),
             err,
@@ -356,16 +429,44 @@ impl Elaborator {
         })?;
 
         self.globals.insert(decl.name.clone(), (ty_id, body_id));
+        let _ = self
+            .global_terms
+            .insert((body_id, ty_id), decl.name.clone());
         Ok(CheckedDecl {
             kind: decl.kind,
             name: decl.name.clone(),
             param_names: decl.params.iter().map(|p| p.name.name.clone()).collect(),
             ty: ty_id,
             body: body_id,
+            span: decl.span,
+            name_span: decl.name_span,
         })
     }
 
+    pub(crate) fn check_holes(&self) -> Result<(), ElabError> {
+        match self.holes.first() {
+            Some(&span) => Err(ElabError::UnfilledHoles {
+                decl: self.decl_name.clone(),
+                count: self.holes.len(),
+                span,
+            }),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn elab_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Value>,
+    ) -> Result<TermId, ElabError> {
+        let id = self.elab_expr_kind(expr, expected)?;
+        if self.recording && !matches!(expr.kind, ExprKind::Hole(_)) {
+            self.record_type(expr, id, expected);
+        }
+        Ok(id)
+    }
+
+    fn elab_expr_kind(
         &mut self,
         expr: &Expr,
         expected: Option<&Value>,
@@ -468,21 +569,28 @@ impl Elaborator {
                 type_name,
                 ctor_name,
                 args,
-                ..
-            } => self.elab_ctor(type_name, ctor_name, args, expected, expr.span),
+                name_span,
+            } => {
+                self.record_ctor(type_name, ctor_name, *name_span);
+                self.elab_ctor(type_name, ctor_name, args, expected, expr.span)
+            }
             ExprKind::StructLit {
                 type_name,
                 type_args,
                 fields,
-                ..
-            } => self.elab_struct_lit(type_name, type_args, fields, expected, expr.span),
+                name_span,
+            } => {
+                self.record_data(type_name, *name_span);
+                self.elab_struct_lit(type_name, type_args, fields, expected, expr.span)
+            }
             ExprKind::Field { target, name } => self.elab_field(target, name, expr.span),
             ExprKind::Auto => self.elab_auto(expected, expr.span),
-            ExprKind::Hole(_) => Err(ElabError::UnfilledHoles {
-                decl: self.decl_name.clone(),
-                count: 1,
-                span: expr.span,
-            }),
+            ExprKind::Block(inner) => self.elab_expr(inner, expected),
+            ExprKind::Hole(name) => {
+                self.holes.push(expr.span);
+                self.record_goal(expr.span, GoalOrigin::Hole(name.clone()), expected, None);
+                Ok(self.arena.tt())
+            }
             ExprKind::VType {
                 dim,
                 ty0,
@@ -552,8 +660,12 @@ impl Elaborator {
                 span,
             });
         };
+        self.record_goal(span, GoalOrigin::Auto, Some(goal), None);
         match apollo_auto::prove(&mut self.arena, &mut self.ctx, goal) {
-            Ok(term) => Ok(term),
+            Ok(term) => {
+                self.facts.auto_proofs += 1;
+                Ok(term)
+            }
             Err(apollo_auto::AutoError::Unproved {
                 lhs,
                 rhs,
@@ -611,32 +723,55 @@ impl Elaborator {
             && !self.locals.iter().any(|l| l == name)
             && self.data_map.contains_key(name)
         {
+            self.record_data(name, head.span);
             return self.elab_data_type_app(name, &rev_args, expr.span);
         }
 
         let mut func_id = self.elab_expr(head, None)?;
+        let mut func_ty = infer(&self.arena, &mut self.ctx, Multiplicity::Zero, func_id)
+            .ok()
+            .map(|(ty, _)| ty);
         for arg in rev_args {
-            let expected_arg = infer(&self.arena, &mut self.ctx, Multiplicity::Zero, func_id)
-                .ok()
-                .and_then(|(ty, _)| match ty {
-                    Value::Pi { domain, .. } => Some((*domain).clone()),
-                    _ => None,
-                });
+            let (expected_arg, codomain) = match func_ty {
+                Some(Value::Pi {
+                    domain, codomain, ..
+                }) => (Some((*domain).clone()), Some(codomain)),
+                _ => (None, None),
+            };
             let arg_id = self.elab_expr(arg, expected_arg.as_ref())?;
             func_id = self.arena.app(func_id, arg_id);
+            func_ty = match codomain {
+                Some(cod) => {
+                    let arg_val = self.eval_in_ctx(arg_id, arg.span)?;
+                    cod.apply(&self.arena, arg_val).ok()
+                }
+                None => None,
+            };
         }
         Ok(func_id)
     }
 
     fn resolve_var(&mut self, name: &str, span: Span) -> Result<TermId, ElabError> {
         if let Some(pos) = self.locals.iter().rposition(|local| local == name) {
+            if let Some(binder_span) = self.local_spans[pos] {
+                self.record_resolution(
+                    span,
+                    Target::Local {
+                        name: name.to_owned(),
+                        binder_span,
+                    },
+                );
+            }
             let idx = u32::try_from(self.locals.len() - 1 - pos).unwrap_or(u32::MAX);
             return Ok(self.arena.var(Index(idx)));
         }
+        self.deps.push(name.to_owned());
         if let Some(&(ty_id, body_id)) = self.globals.get(name) {
+            self.record_resolution(span, Target::Decl(name.to_owned()));
             return Ok(self.arena.ann(body_id, ty_id));
         }
         if self.data_map.contains_key(name) {
+            self.record_data(name, span);
             return self.elab_data_type_app(name, &[], span);
         }
         Err(ElabError::UnknownName {
@@ -678,6 +813,7 @@ impl Elaborator {
     ) -> Result<TermId, ElabError> {
         let mut current_expected = expected.cloned();
         let mut mults = Vec::with_capacity(params.len());
+        let base = self.ctx.depth();
         for (mult, name) in params {
             let (dom_ty, next_expected) = match current_expected {
                 Some(Value::Pi {
@@ -694,6 +830,9 @@ impl Elaborator {
             current_expected = next_expected;
         }
         let body_res = self.elab_expr(body, current_expected.as_ref());
+        if let Ok(body_id) = body_res {
+            self.record_usages(base, body_id, current_expected.as_ref());
+        }
         for _ in params {
             self.pop_binding();
         }
@@ -853,8 +992,12 @@ impl Elaborator {
         let ty_id = self.elab_expr(parts.ty, None)?;
         let ty_val = self.eval_in_ctx(ty_id, parts.ty.span)?;
         let val_id = self.elab_expr(parts.value, Some(&ty_val))?;
+        let base = self.ctx.depth();
         let _ = self.push_binder(parts.name, ty_val, to_mult(parts.mult));
         let body_res = self.elab_expr(parts.body, Some(exp_val));
+        if let Ok(body_id) = body_res {
+            self.record_usages(base, body_id, Some(exp_val));
+        }
         let cod_res = quote(&mut self.arena, self.ctx.depth(), exp_val);
         self.pop_binding();
         let body_id = body_res?;
@@ -942,6 +1085,9 @@ impl Elaborator {
             });
         };
 
+        if self.recording {
+            self.trace_match(scrut_id, motive, motive_id, arms, span);
+        }
         match scrut_ty {
             Value::Void => self.elab_void_match(motive_id, scrut_id, arms, span),
             Value::Unit => self.elab_unit_match(motive_id, &motive_cl, scrut_id, arms, span),
@@ -952,6 +1098,39 @@ impl Elaborator {
                 span: scrut.span,
             }),
         }
+    }
+
+    fn trace_match(
+        &mut self,
+        scrut_id: TermId,
+        motive: Option<&(Vec<Ident>, Box<Expr>)>,
+        motive_id: TermId,
+        arms: &[MatchArm],
+        span: Span,
+    ) {
+        let binder = motive
+            .and_then(|(names, _)| names.first())
+            .map_or_else(|| "x".to_owned(), |name| name.name.clone());
+        let mut names = self.locals.clone();
+        names.push(binder.clone());
+        let body = self.printer().show(motive_id, &names);
+        let arms = arms
+            .iter()
+            .map(|arm| ArmTrace {
+                ctor: pattern_label(&arm.pat),
+                span: Some(arm.span),
+                status: ArmStatus::Written,
+            })
+            .collect();
+        let trace = MatchTrace {
+            span,
+            scrutinee: self.show_term(scrut_id),
+            motive: format!("|{binder}| {body}"),
+            explicit: motive.is_some(),
+            generalized: Vec::new(),
+            arms,
+        };
+        self.facts.matches.push(trace);
     }
 
     fn elab_void_match(
@@ -997,6 +1176,12 @@ impl Elaborator {
                 err: TypeError::Eval(err),
                 span,
             })?;
+        self.record_goal(
+            arm.body.span,
+            GoalOrigin::Arm("()".to_owned()),
+            Some(&exp),
+            None,
+        );
         let on_unit = self.elab_expr(&arm.body, Some(&exp))?;
         Ok(self.arena.unit_elim(motive_id, on_unit, scrut_id))
     }
@@ -1044,7 +1229,19 @@ impl Elaborator {
                     err: TypeError::Eval(err),
                     span,
                 })?;
+        self.record_goal(
+            true_expr.span,
+            GoalOrigin::Arm("true".to_owned()),
+            Some(&true_ty),
+            None,
+        );
         let on_true = self.elab_expr(true_expr, Some(&true_ty))?;
+        self.record_goal(
+            false_expr.span,
+            GoalOrigin::Arm("false".to_owned()),
+            Some(&false_ty),
+            None,
+        );
         let on_false = self.elab_expr(false_expr, Some(&false_ty))?;
         Ok(self.arena.bool_elim(motive_id, on_true, on_false, scrut_id))
     }
@@ -1086,8 +1283,15 @@ impl Elaborator {
                 err: TypeError::Eval(err),
                 span,
             })?;
+        self.record_goal(
+            zero_expr.span,
+            GoalOrigin::Arm("zero".to_owned()),
+            Some(&base_ty),
+            None,
+        );
         let base_id = self.elab_expr(zero_expr, Some(&base_ty))?;
 
+        let first = self.ctx.depth();
         let pred_var = self.push_binder(pred_name, Value::Nat, Multiplicity::Many);
         let ih_ty = motive_cl
             .apply(&self.arena, pred_var.clone())
@@ -1108,7 +1312,16 @@ impl Elaborator {
         } else {
             let _ = self.push_var("_".to_owned(), ih_ty);
         }
+        self.record_goal(
+            succ_expr.span,
+            GoalOrigin::Arm("succ".to_owned()),
+            Some(&succ_ty),
+            None,
+        );
         let step_res = self.elab_expr(succ_expr, Some(&succ_ty));
+        if let Ok(step_id) = step_res {
+            self.record_usages(first, step_id, Some(&succ_ty));
+        }
         self.pop_binding();
         self.pop_binding();
         Ok(self.arena.nat_elim(motive_id, base_id, step_res?, scrut_id))

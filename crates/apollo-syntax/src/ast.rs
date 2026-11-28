@@ -7,6 +7,22 @@ pub enum MultAst {
     Many,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+impl Ident {
+    #[must_use]
+    pub fn new(name: &str, span: Span) -> Self {
+        Self {
+            name: name.to_owned(),
+            span,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     pub items: Vec<ModuleItem>,
@@ -26,7 +42,7 @@ pub enum DataKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathBoundaryAst {
-    pub dim_name: String,
+    pub dim_name: Ident,
     pub left: Expr,
     pub right: Expr,
 }
@@ -34,6 +50,7 @@ pub struct PathBoundaryAst {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantDecl {
     pub name: String,
+    pub name_span: Span,
     pub fields: Vec<Param>,
     pub path: Option<PathBoundaryAst>,
     pub result: Option<Expr>,
@@ -44,6 +61,7 @@ pub struct VariantDecl {
 pub struct DataDecl {
     pub kind: DataKind,
     pub name: String,
+    pub name_span: Span,
     pub params: Vec<Param>,
     pub indices: Vec<Param>,
     pub level: Option<u32>,
@@ -61,6 +79,7 @@ pub enum DeclKind {
 pub struct Decl {
     pub kind: DeclKind,
     pub name: String,
+    pub name_span: Span,
     pub params: Vec<Param>,
     pub ret_ty: Expr,
     pub body: Expr,
@@ -70,7 +89,7 @@ pub struct Decl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
     pub mult: MultAst,
-    pub name: String,
+    pub name: Ident,
     pub ty: Expr,
     pub span: Span,
 }
@@ -78,7 +97,7 @@ pub struct Param {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HComBranch {
     pub cof: CofExpr,
-    pub dim_name: String,
+    pub dim_name: Ident,
     pub tube: Expr,
     pub span: Span,
 }
@@ -117,19 +136,21 @@ pub enum Pattern {
     False(Span),
     Zero(Span),
     Succ {
-        pred: String,
-        ih: Option<String>,
+        pred: Ident,
+        ih: Option<Ident>,
         span: Span,
     },
     Ctor {
         type_name: String,
         ctor_name: String,
-        binders: Vec<String>,
+        name_span: Span,
+        binders: Vec<Ident>,
         span: Span,
     },
     Struct {
         type_name: String,
-        fields: Vec<(String, String)>,
+        name_span: Span,
+        fields: Vec<(String, Ident)>,
         span: Span,
     },
 }
@@ -153,7 +174,7 @@ pub enum ExprKind {
         codomain: Box<Expr>,
     },
     Lam {
-        params: Vec<(MultAst, String)>,
+        params: Vec<(MultAst, Ident)>,
         body: Box<Expr>,
     },
     App {
@@ -162,7 +183,7 @@ pub enum ExprKind {
     },
     Sigma {
         mult: MultAst,
-        name: String,
+        name: Ident,
         first: Box<Expr>,
         second: Box<Expr>,
     },
@@ -177,13 +198,13 @@ pub enum ExprKind {
         ty: Box<Expr>,
     },
     Path {
-        dim_name: String,
+        dim_name: Ident,
         family: Box<Expr>,
         left: Box<Expr>,
         right: Box<Expr>,
     },
     PLam {
-        dim_name: String,
+        dim_name: Ident,
         body: Box<Expr>,
     },
     PApp {
@@ -191,7 +212,7 @@ pub enum ExprKind {
         dim: Box<Expr>,
     },
     Coe {
-        dim_name: String,
+        dim_name: Ident,
         line: Box<Expr>,
         src: Box<Expr>,
         dst: Box<Expr>,
@@ -224,7 +245,7 @@ pub enum ExprKind {
     },
     Let {
         mult: MultAst,
-        name: String,
+        name: Ident,
         ty: Box<Expr>,
         value: Box<Expr>,
         body: Box<Expr>,
@@ -243,18 +264,21 @@ pub enum ExprKind {
         rhs: Box<Expr>,
     },
     Auto,
+    Hole(Option<String>),
     Match {
         scrut: Box<Expr>,
-        motive: Option<(Vec<String>, Box<Expr>)>,
+        motive: Option<(Vec<Ident>, Box<Expr>)>,
         arms: Vec<MatchArm>,
     },
     Ctor {
         type_name: String,
         ctor_name: String,
+        name_span: Span,
         args: Vec<Expr>,
     },
     StructLit {
         type_name: String,
+        name_span: Span,
         type_args: Vec<Expr>,
         fields: Vec<(String, Expr)>,
     },

@@ -1,8 +1,8 @@
 use std::fmt;
 
 use crate::ast::{
-    CofExpr, DataDecl, DataKind, Decl, DeclKind, Expr, ExprKind, HComBranch, MatchArm, Module,
-    ModuleItem, MultAst, Param, PathBoundaryAst, Pattern, VariantDecl,
+    CofExpr, DataDecl, DataKind, Decl, DeclKind, Expr, ExprKind, HComBranch, Ident, MatchArm,
+    Module, ModuleItem, MultAst, Param, PathBoundaryAst, Pattern, VariantDecl,
 };
 use crate::lexer::{LexError, Token, TokenKind, lex};
 use crate::span::Span;
@@ -136,6 +136,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_binder(&mut self, label: &str) -> Result<Ident, ParseError> {
+        self.expect_ident(label)
+            .map(|(name, span)| Ident { name, span })
+    }
+
     fn expect_int(&mut self, label: &str) -> Result<(u32, Span), ParseError> {
         let token = self.peek().clone();
         if let TokenKind::Int(val) = token.kind {
@@ -217,7 +222,7 @@ impl<'a> Parser<'a> {
 
     fn parse_enum(&mut self) -> Result<DataDecl, ParseError> {
         let start = self.expect(&TokenKind::Enum, "'enum'")?;
-        let (name, _) = self.expect_ident("enum name")?;
+        let (name, name_span) = self.expect_ident("enum name")?;
         let params = self.parse_opt_data_params()?;
         let (indices, level) = self.parse_opt_enum_sig()?;
         let _ = self.expect(&TokenKind::LBrace, "'{'")?;
@@ -234,6 +239,7 @@ impl<'a> Parser<'a> {
         Ok(DataDecl {
             kind: DataKind::Enum,
             name,
+            name_span,
             params,
             indices,
             level,
@@ -251,9 +257,12 @@ impl<'a> Parser<'a> {
             while !self.check(&TokenKind::RParen) {
                 if self.check(&TokenKind::LAngle) {
                     let _ = self.advance();
-                    let (dname, _) = self.expect_ident("dimension name")?;
+                    let (dname, dspan) = self.expect_ident("dimension name")?;
                     let _ = self.expect(&TokenKind::RAngle, "'>'")?;
-                    dim_name = Some(dname);
+                    dim_name = Some(Ident {
+                        name: dname,
+                        span: dspan,
+                    });
                     if self.check(&TokenKind::Comma) {
                         let _ = self.advance();
                     }
@@ -294,6 +303,7 @@ impl<'a> Parser<'a> {
         };
         Ok(VariantDecl {
             name: vname,
+            name_span: vstart,
             fields,
             path,
             result,
@@ -303,7 +313,7 @@ impl<'a> Parser<'a> {
 
     fn parse_struct(&mut self) -> Result<DataDecl, ParseError> {
         let start = self.expect(&TokenKind::Struct, "'struct'")?;
-        let (name, _) = self.expect_ident("struct name")?;
+        let (name, name_span) = self.expect_ident("struct name")?;
         let params = self.parse_opt_data_params()?;
         let level = self.parse_opt_universe_ann()?;
         let _ = self.expect(&TokenKind::LBrace, "'{'")?;
@@ -321,11 +331,13 @@ impl<'a> Parser<'a> {
         Ok(DataDecl {
             kind: DataKind::Struct,
             name: name.clone(),
+            name_span,
             params,
             indices: Vec::new(),
             level,
             variants: vec![VariantDecl {
                 name,
+                name_span,
                 fields,
                 path: None,
                 result: None,
@@ -353,17 +365,18 @@ impl<'a> Parser<'a> {
                 });
             }
         };
-        let (name, _) = self.expect_ident("declaration name")?;
+        let (name, name_span) = self.expect_ident("declaration name")?;
         let _ = self.expect(&TokenKind::LParen, "'('")?;
         let params = self.parse_param_list()?;
         let _ = self.expect(&TokenKind::RParen, "')'")?;
         let _ = self.expect(&TokenKind::Arrow, "'->'")?;
         let ret_ty = self.parse_expr_no_struct()?;
-        let body = self.parse_block()?;
-        let span = start.merge(body.span);
+        let (body, block_span) = self.parse_block()?;
+        let span = start.merge(block_span);
         Ok(Decl {
             kind,
             name,
+            name_span,
             params,
             ret_ty,
             body,
@@ -387,7 +400,7 @@ impl<'a> Parser<'a> {
     fn parse_param(&mut self) -> Result<Param, ParseError> {
         let start = self.peek().span;
         let mult = self.parse_opt_mult();
-        let (name, _) = self.expect_ident("parameter name")?;
+        let name = self.expect_binder("parameter name")?;
         let _ = self.expect(&TokenKind::Colon, "':'")?;
         let ty = self.parse_expr()?;
         let span = start.merge(ty.span);
@@ -417,7 +430,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_block(&mut self) -> Result<Expr, ParseError> {
+    fn parse_block(&mut self) -> Result<(Expr, Span), ParseError> {
         let start = self.expect(&TokenKind::LBrace, "'{'")?;
         let prev = self.allow_struct_lit;
         self.allow_struct_lit = true;
@@ -425,17 +438,14 @@ impl<'a> Parser<'a> {
         self.allow_struct_lit = prev;
         let expr = expr_res?;
         let end = self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(Expr {
-            kind: expr.kind,
-            span: start.merge(end),
-        })
+        Ok((expr, start.merge(end)))
     }
 
     fn parse_block_body(&mut self) -> Result<Expr, ParseError> {
         if self.check(&TokenKind::Let) {
             let start = self.advance().span;
             let mult = self.parse_opt_mult();
-            let (name, _) = self.expect_ident("binding name")?;
+            let name = self.expect_binder("binding name")?;
             let _ = self.expect(&TokenKind::Colon, "':'")?;
             let ty = self.parse_expr()?;
             let _ = self.expect(&TokenKind::Eq, "'='")?;
@@ -527,7 +537,7 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         while !self.check(&TokenKind::Pipe) {
             let mult = self.parse_opt_mult();
-            let (name, _) = self.expect_ident("lambda parameter")?;
+            let name = self.expect_binder("lambda parameter")?;
             params.push((mult, name));
             if self.check(&TokenKind::Comma) {
                 let _ = self.advance();
@@ -549,7 +559,7 @@ impl<'a> Parser<'a> {
 
     fn parse_plam(&mut self) -> Result<Expr, ParseError> {
         let start = self.expect(&TokenKind::LAngle, "'<'")?;
-        let (dim_name, _) = self.expect_ident("dimension variable")?;
+        let dim_name = self.expect_binder("dimension variable")?;
         let _ = self.expect(&TokenKind::RAngle, "'>'")?;
         let body = self.parse_expr()?;
         let span = start.merge(body.span);
@@ -596,7 +606,8 @@ impl<'a> Parser<'a> {
                     let (fields, end_brace) = self.parse_struct_lit_fields()?;
                     expr = Expr {
                         kind: ExprKind::StructLit {
-                            type_name,
+                            type_name: type_name.name,
+                            name_span: type_name.span,
                             type_args,
                             fields,
                         },
@@ -711,6 +722,7 @@ impl<'a> Parser<'a> {
                 kind: ExprKind::Ctor {
                     type_name: name,
                     ctor_name,
+                    name_span: start.merge(ctor_span),
                     args,
                 },
                 span: start.merge(end),
@@ -720,6 +732,7 @@ impl<'a> Parser<'a> {
             Ok(Expr {
                 kind: ExprKind::StructLit {
                     type_name: name,
+                    name_span: start,
                     type_args: Vec::new(),
                     fields,
                 },
@@ -772,9 +785,10 @@ impl<'a> Parser<'a> {
             TokenKind::Nat => Ok(self.single_token_expr(ExprKind::Nat, token.span)),
             TokenKind::Zero => Ok(self.single_token_expr(ExprKind::Zero, token.span)),
             TokenKind::Auto => Ok(self.single_token_expr(ExprKind::Auto, token.span)),
+            TokenKind::Hole(name) => Ok(self.single_token_expr(ExprKind::Hole(name), token.span)),
             TokenKind::Succ => self.parse_succ(),
             TokenKind::Match => self.parse_match(),
-            TokenKind::LBrace => self.parse_block(),
+            TokenKind::LBrace => self.parse_block().map(|(expr, _)| expr),
             TokenKind::LParen => self.parse_paren_expr(),
             _ => Err(ParseError::UnexpectedToken {
                 expected: "expression".to_owned(),
@@ -787,7 +801,7 @@ impl<'a> Parser<'a> {
         let start = self.expect(&TokenKind::Sigma, "'Sigma'")?;
         let _ = self.expect(&TokenKind::LParen, "'('")?;
         let mult = self.parse_opt_mult();
-        let (name, _) = self.expect_ident("binder name")?;
+        let name = self.expect_binder("binder name")?;
         let _ = self.expect(&TokenKind::Colon, "':'")?;
         let first = self.parse_expr()?;
         let _ = self.expect(&TokenKind::Comma, "','")?;
@@ -807,7 +821,7 @@ impl<'a> Parser<'a> {
     fn parse_path(&mut self) -> Result<Expr, ParseError> {
         let start = self.expect(&TokenKind::Path, "'Path'")?;
         let _ = self.expect(&TokenKind::LParen, "'('")?;
-        let (dim_name, _) = self.expect_ident("dimension variable")?;
+        let dim_name = self.expect_binder("dimension variable")?;
         let _ = self.expect(&TokenKind::FatArrow, "'=>'")?;
         let family = self.parse_expr()?;
         let _ = self.expect(&TokenKind::Comma, "','")?;
@@ -829,7 +843,7 @@ impl<'a> Parser<'a> {
     fn parse_coe(&mut self) -> Result<Expr, ParseError> {
         let start = self.expect(&TokenKind::Coe, "'coe'")?;
         let _ = self.expect(&TokenKind::LParen, "'('")?;
-        let (dim_name, _) = self.expect_ident("dimension variable")?;
+        let dim_name = self.expect_binder("dimension variable")?;
         let _ = self.expect(&TokenKind::FatArrow, "'=>'")?;
         let line = self.parse_expr()?;
         let _ = self.expect(&TokenKind::Comma, "','")?;
@@ -957,7 +971,7 @@ impl<'a> Parser<'a> {
         let cof = self.parse_cof_or()?;
         let _ = self.expect(&TokenKind::FatArrow, "'=>'")?;
         let _ = self.expect(&TokenKind::LAngle, "'<'")?;
-        let (dim_name, _) = self.expect_ident("tube dimension variable")?;
+        let dim_name = self.expect_binder("tube dimension variable")?;
         let _ = self.expect(&TokenKind::RAngle, "'>'")?;
         let tube = self.parse_expr()?;
         let span = start.merge(tube.span);
@@ -1047,10 +1061,10 @@ impl<'a> Parser<'a> {
         let motive = if self.check(&TokenKind::As) {
             let _ = self.advance();
             let _ = self.expect(&TokenKind::Pipe, "'|'")?;
-            let mut names = vec![self.expect_ident("motive binder")?.0];
+            let mut names = vec![self.expect_binder("motive binder")?];
             while self.check(&TokenKind::Comma) {
                 let _ = self.advance();
-                names.push(self.expect_ident("motive binder")?.0);
+                names.push(self.expect_binder("motive binder")?);
             }
             let _ = self.expect(&TokenKind::Pipe, "'|'")?;
             let motive_ty = self.parse_expr_no_struct()?;
@@ -1111,11 +1125,10 @@ impl<'a> Parser<'a> {
             TokenKind::Succ => {
                 let start = self.advance().span;
                 let _ = self.expect(&TokenKind::LParen, "'('")?;
-                let (pred, _) = self.expect_ident("predecessor binder")?;
+                let pred = self.expect_binder("predecessor binder")?;
                 let ih = if self.check(&TokenKind::Comma) {
                     let _ = self.advance();
-                    let (ih_name, _) = self.expect_ident("induction hypothesis binder")?;
-                    Some(ih_name)
+                    Some(self.expect_binder("induction hypothesis binder")?)
                 } else {
                     None
                 };
@@ -1148,8 +1161,7 @@ impl<'a> Parser<'a> {
             let end = if self.check(&TokenKind::LParen) {
                 let _ = self.advance();
                 while !self.check(&TokenKind::RParen) {
-                    let (b, _) = self.expect_ident("pattern binder")?;
-                    binders.push(b);
+                    binders.push(self.expect_binder("pattern binder")?);
                     if self.check(&TokenKind::Comma) {
                         let _ = self.advance();
                     } else {
@@ -1163,6 +1175,7 @@ impl<'a> Parser<'a> {
             Ok(Pattern::Ctor {
                 type_name,
                 ctor_name,
+                name_span: start.merge(ctor_span),
                 binders,
                 span: start.merge(end),
             })
@@ -1170,13 +1183,12 @@ impl<'a> Parser<'a> {
             let _ = self.advance();
             let mut fields = Vec::new();
             while !self.check(&TokenKind::RBrace) {
-                let (fname, _) = self.expect_ident("field name")?;
+                let (fname, fspan) = self.expect_ident("field name")?;
                 let binder = if self.check(&TokenKind::Colon) {
                     let _ = self.advance();
-                    let (b, _) = self.expect_ident("field binder")?;
-                    b
+                    self.expect_binder("field binder")?
                 } else {
-                    fname.clone()
+                    Ident::new(&fname, fspan)
                 };
                 fields.push((fname, binder));
                 if self.check(&TokenKind::Comma) {
@@ -1188,6 +1200,7 @@ impl<'a> Parser<'a> {
             let end = self.expect(&TokenKind::RBrace, "'}'")?;
             Ok(Pattern::Struct {
                 type_name,
+                name_span: start,
                 fields,
                 span: start.merge(end),
             })
@@ -1249,7 +1262,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn split_var_app(expr: &Expr) -> Option<(String, Vec<Expr>)> {
+fn split_var_app(expr: &Expr) -> Option<(Ident, Vec<Expr>)> {
     let mut cur = expr;
     let mut rev_args = Vec::new();
     while let ExprKind::App { func, arg } = &cur.kind {
@@ -1258,7 +1271,7 @@ fn split_var_app(expr: &Expr) -> Option<(String, Vec<Expr>)> {
     }
     if let ExprKind::Var(name) = &cur.kind {
         rev_args.reverse();
-        Some((name.clone(), rev_args))
+        Some((Ident::new(name, cur.span), rev_args))
     } else {
         None
     }
@@ -1289,7 +1302,8 @@ const fn cof_span(cof: &CofExpr) -> Span {
 #[cfg(test)]
 mod tests {
     use super::{ParseError, parse_expr, parse_module};
-    use crate::ast::{DataKind, DeclKind, ExprKind, ModuleItem, MultAst};
+    use crate::Span;
+    use crate::ast::{DataKind, DeclKind, ExprKind, Ident, ModuleItem, MultAst, Pattern};
 
     #[test]
     fn parses_full_apollo_module_with_cubical_theorems() {
@@ -1380,7 +1394,10 @@ mod tests {
             .filter_map(|item| match item {
                 ModuleItem::Data(d) => Some((
                     d.params.len(),
-                    d.indices.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+                    d.indices
+                        .iter()
+                        .map(|p| p.name.name.clone())
+                        .collect::<Vec<_>>(),
                     d.level,
                     d.variants
                         .iter()
@@ -1410,7 +1427,8 @@ mod tests {
         let matched = parse_expr("match v as |k, w| Vec(A, k) { Vec::Nil => v }");
         assert!(matches!(
             matched.map(|e| e.kind),
-            Ok(ExprKind::Match { motive: Some((names, _)), .. }) if names == ["k", "w"]
+            Ok(ExprKind::Match { motive: Some((names, _)), .. })
+                if names == [Ident::new("k", Span::new(12, 13)), Ident::new("w", Span::new(15, 16))]
         ));
         assert!(parse_module("enum Bad : (0 n: Nat) -> Nat { Mk }").is_err());
         assert!(parse_module("enum Bad : Nat { Mk }").is_err());
@@ -1561,11 +1579,12 @@ mod tests {
             Ok(crate::Expr {
                 kind: ExprKind::StructLit {
                     ref type_name,
+                    name_span,
                     ref type_args,
                     ref fields,
                 },
                 ..
-            }) if type_name == "Point" && type_args.len() == 1 && fields.len() == 2
+            }) if type_name == "Point" && name_span == Span::new(0, 5) && type_args.len() == 1 && fields.len() == 2
         ));
     }
 
@@ -1594,7 +1613,7 @@ mod tests {
                 ModuleItem::Data(d)
                     if d.variants.len() == 2
                         && d.variants[0].path.is_none()
-                        && d.variants[1].path.as_ref().is_some_and(|p| p.dim_name == "i")
+                        && d.variants[1].path.as_ref().is_some_and(|p| p.dim_name.name == "i")
             ));
             assert!(matches!(
                 &m.items[1],
@@ -1613,12 +1632,12 @@ mod tests {
         let sum = parse_expr("a + f(b) + p @ i");
         assert!(sum.is_ok(), "unexpected error: {:?}", sum.err());
         if let Ok(expr) = sum {
-            assert_eq!(expr.span, crate::Span::new(0, 16));
+            assert_eq!(expr.span, Span::new(0, 16));
             assert!(matches!(
                 &expr.kind,
                 ExprKind::Add { lhs, rhs }
                     if matches!(rhs.kind, ExprKind::PApp { .. })
-                        && lhs.span == crate::Span::new(0, 8)
+                        && lhs.span == Span::new(0, 8)
                         && matches!(
                             &lhs.kind,
                             ExprKind::Add { lhs: a, rhs: fb }
@@ -1645,13 +1664,125 @@ mod tests {
     #[test]
     fn parses_auto_as_expression_atom() {
         let auto = parse_expr("auto");
-        assert!(auto.is_ok_and(|e| e.kind == ExprKind::Auto && e.span == crate::Span::new(0, 4)));
+        assert!(auto.is_ok_and(|e| e.kind == ExprKind::Auto && e.span == Span::new(0, 4)));
         let in_arm = parse_expr("match n { zero => auto, succ(k, ih) => auto }");
         assert!(matches!(
             in_arm.map(|e| e.kind),
             Ok(ExprKind::Match { arms, .. })
                 if arms.len() == 2 && arms.iter().all(|a| a.body.kind == ExprKind::Auto)
         ));
+    }
+
+    #[test]
+    fn records_binder_and_declaration_name_spans() {
+        let src = "enum L(0 A: Type 0) { N, C(1 h: A) }\nfn f(1 x: Nat) -> Nat { let 1 y: Nat = x; match y { zero => ?, succ(k, ih) => ?goal } }\nstruct P { 1 a: Nat }";
+        let module = parse_module(src);
+        assert!(module.is_ok(), "{:?}", module.err());
+        let Ok(m) = module else {
+            return;
+        };
+        let text = |span: Span| &src[span.start..span.end];
+        let ModuleItem::Data(list) = &m.items[0] else {
+            return;
+        };
+        assert_eq!(text(list.name_span), "L");
+        assert_eq!(text(list.params[0].name.span), "A");
+        assert_eq!(text(list.variants[1].name_span), "C");
+        assert_eq!(text(list.variants[1].fields[0].name.span), "h");
+        let ModuleItem::Data(point) = &m.items[2] else {
+            return;
+        };
+        assert_eq!(
+            (text(point.name_span), text(point.variants[0].name_span)),
+            ("P", "P")
+        );
+        let ModuleItem::Decl(decl) = &m.items[1] else {
+            return;
+        };
+        assert_eq!(text(decl.name_span), "f");
+        assert!(text(decl.span).starts_with("fn f") && text(decl.span).ends_with("?goal } }"));
+        assert_eq!(parse_expr("{ x }").map(|e| e.span), Ok(Span::new(2, 3)));
+        assert_eq!(text(decl.params[0].name.span), "x");
+        let ExprKind::Let { name, body, .. } = &decl.body.kind else {
+            return;
+        };
+        assert_eq!(text(name.span), "y");
+        let ExprKind::Match { arms, .. } = &body.kind else {
+            return;
+        };
+        assert_eq!(arms[0].body.kind, ExprKind::Hole(None));
+        assert_eq!(text(arms[0].body.span), "?");
+        assert_eq!(arms[1].body.kind, ExprKind::Hole(Some("goal".to_owned())));
+        let Pattern::Succ { pred, ih, .. } = &arms[1].pat else {
+            return;
+        };
+        assert_eq!(
+            (text(pred.span), ih.as_ref().map(|i| text(i.span))),
+            ("k", Some("ih"))
+        );
+    }
+
+    #[test]
+    fn records_expression_binder_spans() {
+        let binders = parse_expr(
+            "|1 a, 0 b| Sigma(1 s: A, <i> coe(j => A, 0, 1, hcom(A, 0, 1, [i = 0 => <t> a], a)))",
+        );
+        let Ok(crate::Expr {
+            kind: ExprKind::Lam { params, body },
+            ..
+        }) = binders
+        else {
+            return;
+        };
+        assert_eq!(
+            params.iter().map(|(_, p)| p.span.start).collect::<Vec<_>>(),
+            [3, 8]
+        );
+        let ExprKind::Sigma { name, second, .. } = &body.kind else {
+            return;
+        };
+        assert_eq!(name.span, Span::new(19, 20));
+        let ExprKind::PLam { dim_name, body } = &second.kind else {
+            return;
+        };
+        assert_eq!(dim_name.span, Span::new(26, 27));
+        let ExprKind::Coe { dim_name, term, .. } = &body.kind else {
+            return;
+        };
+        assert_eq!(dim_name.span, Span::new(33, 34));
+        assert!(
+            matches!(&term.kind, ExprKind::HCom { branches, .. } if branches[0].dim_name.span == Span::new(72, 73))
+        );
+
+        let ctor = parse_expr("match o { L::C(h) => L::C(h), P { a, a: b } => P { a: b } }");
+        let Ok(crate::Expr {
+            kind: ExprKind::Match { arms, .. },
+            ..
+        }) = ctor
+        else {
+            return;
+        };
+        assert!(
+            matches!(&arms[0].pat, Pattern::Ctor { name_span, binders, .. }
+            if *name_span == Span::new(10, 14) && binders[0].span == Span::new(15, 16))
+        );
+        assert!(
+            matches!(&arms[0].body.kind, ExprKind::Ctor { name_span, .. } if *name_span == Span::new(21, 25))
+        );
+        assert!(
+            matches!(&arms[1].pat, Pattern::Struct { name_span, fields, .. }
+            if *name_span == Span::new(30, 31)
+                && fields[0].1 == Ident::new("a", Span::new(34, 35))
+                && fields[1].1 == Ident::new("b", Span::new(40, 41)))
+        );
+        assert!(
+            matches!(&arms[1].body.kind, ExprKind::StructLit { name_span, .. } if *name_span == Span::new(47, 48))
+        );
+        let hit = parse_module("enum S { B, L(<i>) = S::B .. S::B }");
+        assert!(
+            matches!(hit.map(|m| m.items), Ok(items) if matches!(&items[0],
+            ModuleItem::Data(d) if d.variants[1].path.as_ref().is_some_and(|p| p.dim_name.span == Span::new(15, 16))))
+        );
     }
 
     #[test]

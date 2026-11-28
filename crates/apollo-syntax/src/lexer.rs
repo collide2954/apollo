@@ -56,6 +56,7 @@ pub enum TokenKind {
     Or,
     Plus,
     Auto,
+    Hole(Option<String>),
     Eof,
 }
 
@@ -207,6 +208,7 @@ impl<'a> Lexer<'a> {
                 TokenKind::Or
             }
             '|' => TokenKind::Pipe,
+            '?' => self.lex_hole(),
             c if c.is_ascii_digit() => self.lex_int(start)?,
             c if is_ident_start(c) => self.lex_ident(start),
             other => {
@@ -233,6 +235,15 @@ impl<'a> Lexer<'a> {
             span: Span::new(start, end),
         })?;
         Ok(TokenKind::Int(value))
+    }
+
+    fn lex_hole(&mut self) -> TokenKind {
+        if !self.peek().is_some_and(is_ident_start) {
+            return TokenKind::Hole(None);
+        }
+        let start = self.pos();
+        self.rest = self.rest.trim_start_matches(is_ident_continue);
+        TokenKind::Hole(Some(self.source[start..self.pos()].to_owned()))
     }
 
     fn lex_ident(&mut self, start: usize) -> TokenKind {
@@ -380,6 +391,29 @@ mod tests {
                     TokenKind::Eof,
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn lexes_anonymous_and_named_holes() {
+        let tokens = lex("? ?goal ?fn_1 ?1");
+        assert!(tokens.is_ok());
+        if let Ok(list) = tokens {
+            let kinds: Vec<TokenKind> = list.iter().map(|t| t.kind.clone()).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    TokenKind::Hole(None),
+                    TokenKind::Hole(Some("goal".to_owned())),
+                    TokenKind::Hole(Some("fn_1".to_owned())),
+                    TokenKind::Hole(None),
+                    TokenKind::Int(1),
+                    TokenKind::Eof,
+                ]
+            );
+            let spans: Vec<(usize, usize)> =
+                list.iter().map(|t| (t.span.start, t.span.end)).collect();
+            assert_eq!(spans[..5], [(0, 1), (2, 7), (8, 13), (14, 15), (15, 16)]);
         }
     }
 

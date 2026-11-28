@@ -6,7 +6,7 @@ use apollo_kernel::{
     ParamDecl, PathBoundary, Term, TermId, TypeError, check_and_define_inductive, infer,
 };
 use apollo_syntax::{
-    DataDecl, DataKind, Expr, ExprKind, MatchArm, MultAst, Param, Pattern, Span, VariantDecl,
+    DataDecl, DataKind, Expr, ExprKind, Ident, MatchArm, MultAst, Param, Pattern, Span, VariantDecl,
 };
 
 use crate::{
@@ -19,7 +19,7 @@ struct DataBranchSpec<'a> {
     c_idx: usize,
     params: &'a [Value],
     motive_cl: &'a MultiClosure,
-    binders: &'a [String],
+    binders: &'a [Ident],
     reverted: &'a [Reverted],
     body_expr: &'a Expr,
     span: Span,
@@ -60,7 +60,7 @@ impl Elaborator {
             id: self_id,
             kind: data.kind,
             name: data.name.clone(),
-            param_names: data.params.iter().map(|p| p.name.clone()).collect(),
+            param_names: data.params.iter().map(|p| p.name.name.clone()).collect(),
             index_count: data.indices.len(),
             ctors: Vec::new(),
         };
@@ -98,7 +98,7 @@ impl Elaborator {
             id,
             kind: data.kind,
             name: data.name.clone(),
-            param_names: data.params.iter().map(|p| p.name.clone()).collect(),
+            param_names: data.params.iter().map(|p| p.name.name.clone()).collect(),
             index_count: data.indices.len(),
             ctors: checked_ctors,
         };
@@ -156,7 +156,7 @@ impl Elaborator {
         for param in params {
             let ty_id = self.elab_expr(&param.ty, None)?;
             let ty_val = self.eval_in_ctx(ty_id, param.span)?;
-            vars.push(self.push_var(param.name.clone(), ty_val));
+            vars.push(self.push_binder(&param.name, ty_val, Multiplicity::Many));
             decls.push(ParamDecl {
                 mult: to_mult(param.mult),
                 ty: ty_id,
@@ -170,7 +170,7 @@ impl Elaborator {
             return Err(ElabError::InvalidData {
                 message: format!(
                     "index '{}' of '{}' must be erased (multiplicity 0)",
-                    index.name, data.name
+                    index.name.name, data.name
                 ),
                 span: index.span,
             });
@@ -274,7 +274,7 @@ impl Elaborator {
                     }
                 };
                 let mult = to_mult(field.mult);
-                let _ = self.push_var(field.name.clone(), ty_val);
+                let _ = self.push_binder(&field.name, ty_val, Multiplicity::Many);
                 pushed += 1;
                 fields.push(FieldDecl {
                     mult,
@@ -282,7 +282,7 @@ impl Elaborator {
                     is_recursive: false,
                 });
                 checked_fields.push(CheckedField {
-                    name: field.name.clone(),
+                    name: field.name.name.clone(),
                     mult,
                     is_recursive: false,
                 });
@@ -341,7 +341,7 @@ impl Elaborator {
                         return Err(err);
                     }
                 };
-                let _ = self.push_var(field_ast.name.clone(), ty_val);
+                let _ = self.push_binder(&field_ast.name, ty_val, Multiplicity::Many);
                 pushed += 1;
             }
             let boundary_res = self
@@ -710,7 +710,7 @@ impl Elaborator {
         id: InductiveId,
         decl: &InductiveDecl,
         params: &[Value],
-        names: &[String],
+        names: &[Ident],
         span: Span,
     ) -> Result<(), ElabError> {
         let mut args = params.to_vec();
@@ -720,9 +720,13 @@ impl Elaborator {
         for (name, index) in index_names.iter().zip(&decl.indices) {
             let ty =
                 eval(&self.arena, &args, index.ty).map_err(|err| self.eval_error(err, span))?;
-            args.push(self.push_var(name.clone(), ty));
+            args.push(self.push_binder(name, ty, Multiplicity::Many));
         }
-        let _ = self.push_var(scrut_name.clone(), Value::Data { id, params: args });
+        let _ = self.push_binder(
+            scrut_name,
+            Value::Data { id, params: args },
+            Multiplicity::Many,
+        );
         Ok(())
     }
 
@@ -840,7 +844,7 @@ impl Elaborator {
         for (idx, field) in k_ctor.fields.iter().enumerate() {
             let f_ty = eval(&self.arena, &field_env, field.ty)
                 .map_err(|err| self.eval_error(err, spec.span))?;
-            let f_var = self.push_local(spec.binders[idx].clone(), f_ty.clone(), field.mult);
+            let f_var = self.push_binder(&spec.binders[idx], f_ty.clone(), field.mult);
             field_env.push(f_var.clone());
             field_vars.push(f_var);
             field_tys.push(f_ty);
@@ -853,20 +857,19 @@ impl Elaborator {
                 let ih_indices = data_indices(f_ty, param_count);
                 let ih_ty = motive_at(&self.arena, spec.motive_cl, &ih_indices, f_var.clone())
                     .map_err(|err| self.eval_error(err, spec.span))?;
-                let ih_name = if ih_idx < ih_limit {
-                    spec.binders[ih_idx].clone()
+                if ih_idx < ih_limit {
+                    let _ = self.push_binder(&spec.binders[ih_idx], ih_ty, field.mult);
                 } else {
-                    "_".to_owned()
-                };
+                    let _ = self.push_local("_".to_owned(), ih_ty, field.mult);
+                }
                 ih_idx += 1;
-                let _ = self.push_local(ih_name, ih_ty, field.mult);
             }
         }
 
         let mut ctor_args = field_vars;
         if k_ctor.is_path() {
-            let dim_name = spec.binders[spec.binders.len() - 1].clone();
-            ctor_args.push(self.push_dim(dim_name));
+            let dim_name = &spec.binders[spec.binders.len() - 1];
+            ctor_args.push(self.push_dim_binder(dim_name));
         }
 
         let mut ctor_indices = Vec::with_capacity(k_ctor.indices.len());
@@ -1099,7 +1102,7 @@ fn solve(pattern: &Value, actual: &Value, solved: &mut HashMap<u32, Value>) {
     }
 }
 
-type MappedArm<'a> = Option<(Vec<String>, &'a Expr)>;
+type MappedArm<'a> = Option<(Vec<Ident>, &'a Expr)>;
 
 fn map_arms<'a>(info: &CheckedData, arms: &'a [MatchArm]) -> Result<Vec<MappedArm<'a>>, ElabError> {
     let mut mapped: Vec<MappedArm<'a>> = vec![None; info.ctors.len()];
@@ -1153,9 +1156,9 @@ fn map_arms<'a>(info: &CheckedData, arms: &'a [MatchArm]) -> Result<Vec<MappedAr
 
 fn reorder_struct_pat_binders(
     info: &CheckedData,
-    fields: &[(String, String)],
+    fields: &[(String, Ident)],
     span: Span,
-) -> Result<Vec<String>, ElabError> {
+) -> Result<Vec<Ident>, ElabError> {
     let Some(ctor) = info.ctors.first() else {
         return Err(ElabError::InvalidMatch {
             message: format!("struct '{}' has no fields", info.name),
@@ -1164,7 +1167,7 @@ fn reorder_struct_pat_binders(
     };
     let mut provided = HashMap::new();
     for (fname, binder) in fields {
-        if provided.insert(fname.as_str(), binder.as_str()).is_some() {
+        if provided.insert(fname.as_str(), binder).is_some() {
             return Err(ElabError::InvalidMatch {
                 message: format!("duplicate field '{fname}' in pattern for '{}'", info.name),
                 span,
@@ -1193,7 +1196,7 @@ fn reorder_struct_pat_binders(
                 span,
             });
         };
-        ordered.push(binder.to_owned());
+        ordered.push(binder.clone());
     }
     Ok(ordered)
 }

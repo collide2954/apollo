@@ -533,3 +533,88 @@ fn extracted_hits_compiles_and_executes_correctly() {
         );
     }
 }
+
+const VECTORS_DRIVER: &str = r"
+    use apollo_vectors::Vec as V;
+
+    fn to_std<T>(mut xs: V<T>) -> Vec<T> {
+        let mut out = Vec::new();
+        while let V::Cons(h, t) = xs {
+            out.push(h);
+            xs = *t;
+        }
+        out
+    }
+
+    fn main() {
+        let three = apollo_vectors::replicate(3, 7_u128);
+        assert_eq!(apollo_vectors::length(three.clone()), 3);
+        let joined = apollo_vectors::append(apollo_vectors::pair(1_u128, 2), three);
+        let scaled = apollo_vectors::map(|n| n * 10, joined);
+        assert_eq!(to_std(scaled.clone()), vec![10, 20, 70, 70, 70]);
+        assert_eq!(apollo_vectors::head(scaled.clone()), 10);
+        assert_eq!(apollo_vectors::head(apollo_vectors::tail(scaled)), 20);
+        let zipped = apollo_vectors::zip(apollo_vectors::pair('a', 'b'), apollo_vectors::pair(1_u128, 2));
+        assert_eq!(to_std(zipped), vec![('a', 1), ('b', 2)]);
+    }
+";
+
+fn rustc(args: &[&str], extra: &[&std::ffi::OsStr]) -> std::process::Output {
+    let out = Command::new("rustc").args(args).args(extra).output();
+    assert!(out.is_ok(), "cannot run rustc");
+    out.unwrap_or_else(|_| std::process::exit(1))
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn extracted_indexed_vectors_compile_and_execute_correctly() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/vectors.ap");
+    let src = fs::read_to_string(&path).unwrap_or_default();
+    let code = apollo_codegen::compile_source(&src);
+    assert!(code.is_ok(), "codegen failed: {:?}", code.err());
+    let code = code.unwrap_or_default();
+    assert!(code.contains("pub enum Vec<A> {") && code.contains("Vec::Nil => unreachable!(),"));
+
+    let dir = std::env::temp_dir().join(format!("apollo-codegen-vectors-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let (lib_rs, rlib, driver_rs) = (
+        dir.join("vectors.rs"),
+        dir.join("libapollo_vectors.rlib"),
+        dir.join("driver.rs"),
+    );
+    let exe = dir.join(if cfg!(windows) {
+        "driver.exe"
+    } else {
+        "driver"
+    });
+    assert!(fs::write(&lib_rs, &code).is_ok() && fs::write(&driver_rs, VECTORS_DRIVER).is_ok());
+
+    let base = ["--edition=2024", "-D", "warnings"];
+    let lib = rustc(
+        &[
+            &base[..],
+            &["--crate-type=lib", "--crate-name", "apollo_vectors", "-o"],
+        ]
+        .concat(),
+        &[rlib.as_os_str(), lib_rs.as_os_str()],
+    );
+    assert!(
+        lib.status.success(),
+        "{code}\n{}",
+        String::from_utf8_lossy(&lib.stderr)
+    );
+    let extern_arg = format!("apollo_vectors={}", rlib.display());
+    let bin = rustc(
+        &[&base[..], &["--extern", &extern_arg, "-o"]].concat(),
+        &[exe.as_os_str(), driver_rs.as_os_str()],
+    );
+    assert!(
+        bin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bin.stderr)
+    );
+    let run = Command::new(&exe).output();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(run.is_ok_and(|r| r.status.success()));
+}

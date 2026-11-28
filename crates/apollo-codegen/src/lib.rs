@@ -162,6 +162,15 @@ pub(crate) const fn is_erased_value_type(val: &Value) -> bool {
     )
 }
 
+struct ElimParts<'a> {
+    id: apollo_kernel::InductiveId,
+    params: &'a [TermId],
+    motive: TermId,
+    branches: &'a [TermId],
+    scrut: TermId,
+    extra: &'a [TermId],
+}
+
 pub(crate) struct DeclLowerer<'a> {
     pub(crate) arena: &'a mut TermArena,
     globals: &'a HashMap<(TermId, TermId), GlobalSig>,
@@ -451,7 +460,17 @@ impl<'a> DeclLowerer<'a> {
                 motive,
                 branches,
                 scrut,
-            } => self.lower_data_elim(id, &params, motive, &branches, scrut, expected),
+            } => self.lower_data_elim(
+                &ElimParts {
+                    id,
+                    params: &params,
+                    motive,
+                    branches: &branches,
+                    scrut,
+                    extra: &[],
+                },
+                expected,
+            ),
             _ => self.lower_inductive(&term),
         }
     }
@@ -808,6 +827,27 @@ impl<'a> DeclLowerer<'a> {
             && let Some(let_expr) = self.try_lower_let(head, rev_args[0], expected)?
         {
             return Ok(let_expr);
+        }
+
+        if let Some(Term::DataElim {
+            id: did,
+            params,
+            motive,
+            branches,
+            scrut,
+        }) = self.arena.get(head).cloned()
+        {
+            return self.lower_data_elim(
+                &ElimParts {
+                    id: did,
+                    params: &params,
+                    motive,
+                    branches: &branches,
+                    scrut,
+                    extra: &rev_args,
+                },
+                expected,
+            );
         }
 
         if let Some(&Term::Ann {
@@ -1631,7 +1671,7 @@ pub fn r#impl<A>(r#type: A) -> A {
             assert!(code.contains("pub fn tree_sum(t: Tree<u128>) -> u128"));
             assert!(code.contains("v.clone()"));
             assert!(code.contains(
-                "pub fn tail_or_nil<A>(xs: List<A>) -> List<A> {\n    match xs {\n        List::Nil => List::Nil,\n        List::Cons(_v1, v2) => (*v2),\n    }\n}"
+                "pub fn tail_or_nil<A>(xs: List<A>) -> List<A> {\n    match xs {\n        List::Nil => List::Nil,\n        List::Cons(_v1, v2) => *v2,\n    }\n}"
             ));
             assert!(code.contains(
                 "pub fn append<A>(xs: List<A>, ys: List<A>) -> List<A> {\n    fn __apollo_rec_0<A>(scrut: List<A>, ys: List<A>) -> List<A> {\n        match scrut {\n            List::Nil => ys,\n            List::Cons(v2, v3) => {\n                let v4: List<A> = __apollo_rec_0(*v3, ys);\n                List::Cons(v2, Box::new(v4))\n            },\n        }\n    }\n    __apollo_rec_0(xs, ys)\n}"

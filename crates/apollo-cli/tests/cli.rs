@@ -186,6 +186,24 @@ fn binary_checks_and_builds_arithmetic_and_data_examples() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn binary_checks_and_builds_indexed_vectors_example() {
+    let bin = env!("CARGO_BIN_EXE_apollo");
+    let vectors = examples_dir().join("vectors.ap");
+    let check = Command::new(bin).arg("check").arg(&vectors).output();
+    assert!(check.is_ok_and(|out| out.status.success()
+        && String::from_utf8_lossy(&out.stdout).contains("checked 9 declarations")));
+    let build = Command::new(bin).arg("build").arg(&vectors).output();
+    assert!(build.is_ok_and(|out| {
+        let emitted = String::from_utf8_lossy(&out.stdout).into_owned();
+        out.status.success()
+            && emitted.contains("pub fn head<A>(v: Vec<A>) -> A {")
+            && emitted.contains("Vec::Nil => unreachable!(),")
+            && !emitted.contains("length_replicate")
+    }));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn binary_checks_and_builds_auto_example() {
     let bin = env!("CARGO_BIN_EXE_apollo");
     let auto_ap = examples_dir().join("auto.ap");

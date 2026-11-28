@@ -1,17 +1,19 @@
 use std::collections::{BTreeSet, HashMap};
 
 use apollo_elab::CheckedData;
-use apollo_kernel::nbe::{Closure, Value, eval};
-use apollo_kernel::{InductiveId, Multiplicity, TermArena, TermId};
+use apollo_kernel::nbe::{MultiClosure, Value, eval};
+use apollo_kernel::{InductiveId, Multiplicity, Term, TermArena, TermId};
 use apollo_syntax::DataKind;
 
 use crate::escape::escape_ident;
 use crate::ir::{
     CaptureMode, RecCapture, RustDataDef, RustDataKind, RustEnumVariant, RustExpr, RustMatchArm,
-    RustMatchPat, RustPatBinder, RustRecArm, RustStructField, RustType, collect_local_ids,
+    RustMatchPat, RustParam, RustPatBinder, RustRecArm, RustStructField, RustType,
+    collect_local_ids,
 };
 use crate::{
-    Binding, CodegenError, DeclLowerer, LoweredCtorMeta, LoweredDataMeta, is_erased_value_type,
+    Binding, CodegenError, DeclLowerer, ElimParts, LoweredCtorMeta, LoweredDataMeta,
+    is_erased_value_type,
 };
 
 type LoweredArm = (
@@ -194,8 +196,45 @@ struct ArmSpec<'a> {
     meta: &'a LoweredDataMeta,
     k_ctor: &'a apollo_kernel::CtorDecl,
     param_vals: &'a [Value],
-    motive_cl: &'a Closure,
+    motive_cl: &'a MultiClosure,
+    extra: &'a [Option<RustExpr>],
+    ret_is_unit: bool,
     branch_id: TermId,
+}
+
+type Threading = (Vec<(RustParam, RustExpr)>, Vec<Option<RustExpr>>);
+
+fn bind_threaded(threaded: Vec<(RustParam, RustExpr)>, body: RustExpr) -> RustExpr {
+    threaded
+        .into_iter()
+        .rev()
+        .fold(body, |body, (param, value)| RustExpr::Let {
+            id: param.id,
+            name: param.name,
+            ty: param.ty,
+            value: Box::new(value),
+            body: Box::new(body),
+        })
+}
+
+fn data_indices(ty: &Value, param_count: usize) -> Vec<Value> {
+    match ty {
+        Value::Data { params, .. } => params
+            .get(param_count..)
+            .map_or_else(Vec::new, <[Value]>::to_vec),
+        _ => Vec::new(),
+    }
+}
+
+fn motive_at(
+    arena: &TermArena,
+    motive: &MultiClosure,
+    indices: &[Value],
+    scrut: Value,
+) -> Result<Value, apollo_kernel::EvalError> {
+    let mut args = indices.to_vec();
+    args.push(scrut);
+    motive.apply_many(arena, &args)
 }
 
 impl DeclLowerer<'_> {
@@ -284,15 +323,71 @@ impl DeclLowerer<'_> {
         }
     }
 
+    fn elim_result(
+        &mut self,
+        motive_cl: &MultiClosure,
+        indices: &[Value],
+        scrut: TermId,
+        extra: &[TermId],
+    ) -> Result<(Value, Threading), CodegenError> {
+        let eval_err = |decl: &str, err| CodegenError::Eval {
+            decl: decl.to_owned(),
+            err,
+        };
+        let scrut_val = self.eval_term(scrut)?;
+        let mut full_ty = motive_at(self.arena, motive_cl, indices, scrut_val)
+            .map_err(|err| eval_err(&self.decl_name, err))?;
+        let mut threaded = Vec::new();
+        let mut extra_exprs = Vec::with_capacity(extra.len());
+        for &arg in extra {
+            let Value::Pi {
+                mult,
+                domain,
+                codomain,
+            } = full_ty
+            else {
+                return Err(CodegenError::UnsupportedExpr {
+                    decl: self.decl_name.clone(),
+                });
+            };
+            extra_exprs.push(if mult.is_erased() {
+                None
+            } else {
+                let ty = self.lower_val_ty(&domain, mult)?;
+                let value = self.lower_expr(arg, Some(&domain))?;
+                let id = self.alloc_id();
+                let name = format!("v{id}");
+                threaded.push((
+                    RustParam {
+                        id,
+                        name: name.clone(),
+                        ty,
+                    },
+                    value,
+                ));
+                Some(RustExpr::Local { id, name })
+            });
+            let arg_val = self.eval_term(arg)?;
+            full_ty = codomain
+                .apply(self.arena, arg_val)
+                .map_err(|err| eval_err(&self.decl_name, err))?;
+        }
+        Ok((full_ty, (threaded, extra_exprs)))
+    }
+
     pub(crate) fn lower_data_elim(
         &mut self,
-        id: InductiveId,
-        params: &[TermId],
-        motive: TermId,
-        branches: &[TermId],
-        scrut: TermId,
+        elim: &ElimParts<'_>,
         expected: Option<&Value>,
     ) -> Result<RustExpr, CodegenError> {
+        let ElimParts {
+            id,
+            params,
+            motive,
+            branches,
+            scrut,
+            extra,
+        } = *elim;
         let Some(meta) = self.data_metas.get(id.raw() as usize).cloned() else {
             return Err(CodegenError::InvalidTerm {
                 decl: self.decl_name.clone(),
@@ -308,13 +403,14 @@ impl DeclLowerer<'_> {
         for &p in params {
             param_vals.push(self.eval_term(p)?);
         }
-        let scrut_val_ty = Value::Data {
-            id,
-            params: param_vals.clone(),
-        };
+        let scrut_val_ty = self.infer_val_ty(scrut)?;
+        let indices = data_indices(&scrut_val_ty, param_vals.len());
         let scrut_rty = self.lower_val_ty(&scrut_val_ty, Multiplicity::One)?;
         let scrut_expr = self.lower_expr(scrut, Some(&scrut_val_ty))?;
-        let motive_cl = Closure::new(self.env.clone(), motive);
+        let motive_cl = MultiClosure::new(self.env.clone(), motive);
+        let (full_ty, (threaded, arm_extra)) =
+            self.elim_result(&motive_cl, &indices, scrut, extra)?;
+        let ret_val = expected.cloned().unwrap_or(full_ty);
 
         let outer_runtime: Vec<(usize, String, RustType)> = self
             .bindings
@@ -347,6 +443,8 @@ impl DeclLowerer<'_> {
                 k_ctor,
                 param_vals: &param_vals,
                 motive_cl: &motive_cl,
+                extra: &arm_extra,
+                ret_is_unit: matches!(ret_val, Value::Unit),
                 branch_id,
             })?;
             if !arm.1.is_empty() {
@@ -361,23 +459,13 @@ impl DeclLowerer<'_> {
                 .into_iter()
                 .map(|(pat, _, body, _)| RustMatchArm { pat, body })
                 .collect();
-            return Ok(RustExpr::DataMatch {
+            let matched = RustExpr::DataMatch {
                 scrut: Box::new(scrut_expr),
                 arms,
-            });
+            };
+            return Ok(bind_threaded(threaded, matched));
         }
 
-        let ret_val = if let Some(exp) = expected {
-            exp.clone()
-        } else {
-            let scrut_val = self.eval_term(scrut)?;
-            motive_cl
-                .apply(self.arena, scrut_val)
-                .map_err(|err| CodegenError::Eval {
-                    decl: self.decl_name.clone(),
-                    err,
-                })?
-        };
         let ret_ty = self.lower_val_ty(&ret_val, Multiplicity::One)?;
         let helper_id = self.alloc_rec_id();
         Ok(build_rec_data_match(RecMatchSpec {
@@ -387,6 +475,7 @@ impl DeclLowerer<'_> {
             scrut_expr,
             outer_runtime,
             outer_type_params,
+            threaded,
             lowered_arms,
             max_rec_in_arm,
         }))
@@ -396,6 +485,7 @@ impl DeclLowerer<'_> {
         let ctor_meta = &spec.meta.ctors[spec.c_idx];
         let mut field_env = spec.param_vals.to_vec();
         let mut field_vars = Vec::with_capacity(spec.k_ctor.fields.len());
+        let mut field_tys = Vec::with_capacity(spec.k_ctor.fields.len());
         let mut pat_binders = Vec::new();
         let mut rec_field_info = Vec::new();
         let mut pushed = 0_usize;
@@ -432,29 +522,21 @@ impl DeclLowerer<'_> {
             } else {
                 Binding::Erased
             };
-            let f_var = self.push_binding(f_ty_val, binding);
+            let f_var = self.push_binding(f_ty_val.clone(), binding);
             pushed += 1;
             field_env.push(f_var.clone());
             field_vars.push(f_var);
+            field_tys.push(f_ty_val);
         }
 
-        let ih_bindings = self.push_arm_ihs(spec.motive_cl, &field_vars, &rec_field_info)?;
+        let ih_bindings = self.push_arm_ihs(
+            spec.motive_cl,
+            (&field_vars, &field_tys, spec.param_vals.len()),
+            &rec_field_info,
+        )?;
         pushed += ih_bindings.len();
 
-        let ctor_val = Value::Ctor {
-            id: spec.id,
-            ctor: u32::try_from(spec.c_idx).unwrap_or(u32::MAX),
-            params: spec.param_vals.to_vec(),
-            args: field_vars,
-        };
-        let branch_ty =
-            spec.motive_cl
-                .apply(self.arena, ctor_val)
-                .map_err(|err| CodegenError::Eval {
-                    decl: self.decl_name.clone(),
-                    err,
-                })?;
-        let body_res = self.lower_expr(spec.branch_id, Some(&branch_ty));
+        let body_res = self.lower_arm_body(spec, &field_env, field_vars, &mut pushed);
         for _ in 0..pushed {
             self.pop_binding();
         }
@@ -481,32 +563,102 @@ impl DeclLowerer<'_> {
         Ok((pat, active_recs, body, used_ids))
     }
 
+    fn lower_arm_body(
+        &mut self,
+        spec: &ArmSpec<'_>,
+        field_env: &[Value],
+        field_vars: Vec<Value>,
+        pushed: &mut usize,
+    ) -> Result<RustExpr, CodegenError> {
+        let eval_err = |decl: &str, err| CodegenError::Eval {
+            decl: decl.to_owned(),
+            err,
+        };
+        let mut ctor_indices = Vec::with_capacity(spec.k_ctor.indices.len());
+        for &index in &spec.k_ctor.indices {
+            ctor_indices.push(
+                eval(self.arena, field_env, index).map_err(|err| eval_err(&self.decl_name, err))?,
+            );
+        }
+        let ctor_val = Value::Ctor {
+            id: spec.id,
+            ctor: u32::try_from(spec.c_idx).unwrap_or(u32::MAX),
+            params: spec.param_vals.to_vec(),
+            args: field_vars,
+        };
+        let mut branch_ty = motive_at(self.arena, spec.motive_cl, &ctor_indices, ctor_val)
+            .map_err(|err| eval_err(&self.decl_name, err))?;
+        let mut body_id = spec.branch_id;
+        for arg in spec.extra {
+            let (
+                Value::Pi {
+                    mult,
+                    domain,
+                    codomain,
+                },
+                Some(&Term::Lam { body, .. }),
+            ) = (branch_ty.clone(), self.arena.get(body_id))
+            else {
+                break;
+            };
+            let binding = match arg {
+                None => Binding::Erased,
+                Some(RustExpr::Local { id, name }) => Binding::Runtime {
+                    id: *id,
+                    name: name.clone(),
+                    ty: self.lower_val_ty(&domain, mult)?,
+                    is_boxed: false,
+                },
+                Some(_) => {
+                    return Err(CodegenError::UnsupportedExpr {
+                        decl: self.decl_name.clone(),
+                    });
+                }
+            };
+            let var = self.push_binding((*domain).clone(), binding);
+            *pushed += 1;
+            branch_ty = codomain
+                .apply(self.arena, var)
+                .map_err(|err| eval_err(&self.decl_name, err))?;
+            body_id = body;
+        }
+        if matches!(branch_ty, Value::Unit) && !spec.ret_is_unit {
+            return Ok(RustExpr::Unreachable);
+        }
+        self.lower_expr(body_id, Some(&branch_ty))
+    }
+
     fn push_arm_ihs(
         &mut self,
-        motive_cl: &Closure,
-        field_vars: &[Value],
+        motive_cl: &MultiClosure,
+        (field_vars, field_tys, param_count): (&[Value], &[Value], usize),
         rec_field_info: &[(usize, usize, String)],
     ) -> Result<Vec<(usize, String, usize, String)>, CodegenError> {
         let mut ih_bindings = Vec::with_capacity(rec_field_info.len());
         for &(f_idx, field_id, ref field_name) in rec_field_info {
-            let ih_ty_val = motive_cl
-                .apply(self.arena, field_vars[f_idx].clone())
-                .map_err(|err| CodegenError::Eval {
-                    decl: self.decl_name.clone(),
-                    err,
-                })?;
-            let ih_rty = self.lower_val_ty(&ih_ty_val, Multiplicity::One)?;
+            let ih_indices = data_indices(&field_tys[f_idx], param_count);
+            let ih_ty_val = motive_at(
+                self.arena,
+                motive_cl,
+                &ih_indices,
+                field_vars[f_idx].clone(),
+            )
+            .map_err(|err| CodegenError::Eval {
+                decl: self.decl_name.clone(),
+                err,
+            })?;
             let ih_id = self.alloc_id();
             let ih_name = format!("v{ih_id}");
-            let _ = self.push_binding(
-                ih_ty_val,
-                Binding::Runtime {
+            let binding = self.lower_val_ty(&ih_ty_val, Multiplicity::One).map_or(
+                Binding::Erased,
+                |ih_rty| Binding::Runtime {
                     id: ih_id,
                     name: ih_name.clone(),
                     ty: ih_rty,
                     is_boxed: false,
                 },
             );
+            let _ = self.push_binding(ih_ty_val, binding);
             ih_bindings.push((ih_id, ih_name, field_id, field_name.clone()));
         }
         Ok(ih_bindings)
@@ -520,6 +672,7 @@ struct RecMatchSpec {
     scrut_expr: RustExpr,
     outer_runtime: Vec<(usize, String, RustType)>,
     outer_type_params: Vec<String>,
+    threaded: Vec<(RustParam, RustExpr)>,
     lowered_arms: Vec<LoweredArm>,
     max_rec_in_arm: usize,
 }
@@ -565,6 +718,9 @@ fn build_rec_data_match(spec: RecMatchSpec) -> RustExpr {
     for cap in &captures {
         cap.ty.collect_type_params(&mut referenced_tps);
     }
+    for (param, _) in &spec.threaded {
+        param.ty.collect_type_params(&mut referenced_tps);
+    }
     let type_params: Vec<String> = spec
         .outer_type_params
         .into_iter()
@@ -588,6 +744,7 @@ fn build_rec_data_match(spec: RecMatchSpec) -> RustExpr {
         scrut_ty: spec.scrut_ty,
         ret_ty: spec.ret_ty,
         captures,
+        threaded: spec.threaded,
         scrut: Box::new(spec.scrut_expr),
         arms: rec_arms,
     }

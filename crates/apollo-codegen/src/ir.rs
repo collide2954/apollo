@@ -260,6 +260,7 @@ pub enum RustExpr {
     },
     Global(String),
     Tt,
+    Unreachable,
     BoolLit(bool),
     NatLit(u128),
     Succ(Box<Self>),
@@ -324,6 +325,7 @@ pub enum RustExpr {
         scrut_ty: RustType,
         ret_ty: RustType,
         captures: Vec<RecCapture>,
+        threaded: Vec<(RustParam, Self)>,
         scrut: Box<Self>,
         arms: Vec<RustRecArm>,
     },
@@ -459,7 +461,11 @@ fn count_uses(expr: &RustExpr, loop_captured: &mut BTreeSet<usize>) -> HashMap<u
         RustExpr::Local { id, .. } => {
             counts.insert(*id, 1);
         }
-        RustExpr::Global(_) | RustExpr::Tt | RustExpr::BoolLit(_) | RustExpr::NatLit(_) => {}
+        RustExpr::Global(_)
+        | RustExpr::Tt
+        | RustExpr::Unreachable
+        | RustExpr::BoolLit(_)
+        | RustExpr::NatLit(_) => {}
         RustExpr::Succ(inner)
         | RustExpr::Clone(inner)
         | RustExpr::Field0(inner)
@@ -497,9 +503,13 @@ fn count_uses(expr: &RustExpr, loop_captured: &mut BTreeSet<usize>) -> HashMap<u
         RustExpr::RecDataMatch {
             scrut,
             captures,
+            threaded,
             arms,
             ..
         } => {
+            for (_, arg) in threaded {
+                add_counts(&mut counts, &count_uses(arg, loop_captured));
+            }
             count_rec_data_uses(scrut, captures, arms, loop_captured, &mut counts);
         }
         RustExpr::Tuple(fst, snd)
@@ -558,6 +568,7 @@ fn collect_inner_ownership(
         RustExpr::Local { .. }
         | RustExpr::Global(_)
         | RustExpr::Tt
+        | RustExpr::Unreachable
         | RustExpr::BoolLit(_)
         | RustExpr::NatLit(_) => {}
         RustExpr::Succ(inner)
@@ -675,7 +686,11 @@ fn insert_clones(
                 }
             }
         }
-        RustExpr::Global(_) | RustExpr::Tt | RustExpr::BoolLit(_) | RustExpr::NatLit(_) => {}
+        RustExpr::Global(_)
+        | RustExpr::Tt
+        | RustExpr::Unreachable
+        | RustExpr::BoolLit(_)
+        | RustExpr::NatLit(_) => {}
         RustExpr::Succ(inner)
         | RustExpr::Clone(inner)
         | RustExpr::Field0(inner)
@@ -834,9 +849,13 @@ fn insert_data_clones(
         RustExpr::RecDataMatch {
             scrut,
             captures,
+            threaded,
             arms,
             ..
         } => {
+            for (_, arg) in threaded.iter_mut() {
+                insert_clones(arg, counts, clone_ids, loop_captured, seen);
+            }
             insert_rec_data_clones(
                 scrut,
                 captures,
@@ -861,6 +880,7 @@ fn collect_rec_data_ownership(
     let RustExpr::RecDataMatch {
         scrut,
         captures,
+        threaded,
         clone_bounds: rec_bounds,
         ret_ty,
         arms,
@@ -870,6 +890,16 @@ fn collect_rec_data_ownership(
         return;
     };
     collect_inner_ownership(scrut, counts, loop_captured, clone_bounds, clone_ids);
+    for (param, arg) in threaded.iter_mut() {
+        let uses = counts.get(&param.id).copied().unwrap_or(0);
+        if uses == 0 {
+            param.name = mark_unused(&param.name);
+        } else if uses > 1 && !param.ty.is_callable() && !param.ty.is_copy() {
+            param.ty.collect_type_params(rec_bounds);
+            let _ = clone_ids.insert(param.id);
+        }
+        collect_inner_ownership(arg, counts, loop_captured, clone_bounds, clone_ids);
+    }
     for cap in captures {
         if cap.mode == CaptureMode::ByRefClone {
             cap.ty.collect_type_params(clone_bounds);
@@ -1081,6 +1111,36 @@ fn write_match_pat(pat: &RustMatchPat, out: &mut String) {
     }
 }
 
+fn write_rec_call(
+    helper_name: &str,
+    field_name: &str,
+    threaded: usize,
+    captures: &[RecCapture],
+    out: &mut String,
+) {
+    if threaded > 0 {
+        out.push('|');
+        for idx in 0..threaded {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "__t{idx}");
+        }
+        out.push_str("| ");
+    }
+    out.push_str(helper_name);
+    out.push_str("(*");
+    out.push_str(field_name);
+    for idx in 0..threaded {
+        let _ = write!(out, ", __t{idx}");
+    }
+    for cap in captures {
+        out.push_str(", ");
+        out.push_str(&cap.name);
+    }
+    out.push_str(");\n");
+}
+
 fn write_rec_data_match(expr: &RustExpr, depth: usize, out: &mut String) {
     let RustExpr::RecDataMatch {
         helper_name,
@@ -1089,6 +1149,7 @@ fn write_rec_data_match(expr: &RustExpr, depth: usize, out: &mut String) {
         scrut_ty,
         ret_ty,
         captures,
+        threaded,
         scrut,
         arms,
     } = expr
@@ -1112,6 +1173,12 @@ fn write_rec_data_match(expr: &RustExpr, depth: usize, out: &mut String) {
     }
     out.push_str("(scrut: ");
     scrut_ty.write_to(out);
+    for (param, _) in threaded {
+        out.push_str(", ");
+        out.push_str(&param.name);
+        out.push_str(": ");
+        param.ty.write_to(out);
+    }
     for cap in captures {
         out.push_str(", ");
         out.push_str(&cap.name);
@@ -1139,19 +1206,12 @@ fn write_rec_data_match(expr: &RustExpr, depth: usize, out: &mut String) {
                 write_indent(depth + 3, out);
                 out.push_str("let ");
                 out.push_str(ih_name);
-                if !ret_ty.is_callable() {
+                if threaded.is_empty() && !ret_ty.is_callable() {
                     out.push_str(": ");
                     ret_ty.write_to(out);
                 }
                 out.push_str(" = ");
-                out.push_str(helper_name);
-                out.push_str("(*");
-                out.push_str(field_name);
-                for cap in captures {
-                    out.push_str(", ");
-                    out.push_str(&cap.name);
-                }
-                out.push_str(");\n");
+                write_rec_call(helper_name, field_name, threaded.len(), captures, out);
             }
             write_block_expr(&arm.body, depth + 3, out);
             write_indent(depth + 2, out);
@@ -1166,6 +1226,10 @@ fn write_rec_data_match(expr: &RustExpr, depth: usize, out: &mut String) {
     out.push_str(helper_name);
     out.push('(');
     write_inline_expr(scrut, depth, out);
+    for (_, arg) in threaded {
+        out.push_str(", ");
+        write_inline_expr(arg, depth, out);
+    }
     for cap in captures {
         out.push_str(", ");
         if cap.mode == CaptureMode::ByValue {
@@ -1182,6 +1246,7 @@ fn write_inline_expr(expr: &RustExpr, depth: usize, out: &mut String) {
     match expr {
         RustExpr::Local { name, .. } | RustExpr::Global(name) => out.push_str(name),
         RustExpr::Tt => out.push_str("()"),
+        RustExpr::Unreachable => out.push_str("unreachable!()"),
         RustExpr::BoolLit(val) => out.push_str(if *val { "true" } else { "false" }),
         RustExpr::NatLit(val) => {
             let _ = write!(out, "{val}_u128");
@@ -1278,9 +1343,8 @@ fn write_data_inline_expr(expr: &RustExpr, depth: usize, out: &mut String) {
             out.push(')');
         }
         RustExpr::Deref(inner) => {
-            out.push_str("(*");
+            out.push('*');
             write_atom_expr(inner, depth, out);
-            out.push(')');
         }
         RustExpr::EnumCtor {
             enum_name,
@@ -1343,6 +1407,7 @@ fn write_atom_expr(expr: &RustExpr, depth: usize, out: &mut String) {
     match expr {
         RustExpr::Closure { .. }
         | RustExpr::Succ(_)
+        | RustExpr::Deref(_)
         | RustExpr::VoidMatch(_)
         | RustExpr::UnitMatch { .. }
         | RustExpr::BoolMatch { .. }
@@ -1466,6 +1531,7 @@ mod tests {
                 scrut_ty: list_ty.clone(),
                 ret_ty: callable_ty,
                 captures: Vec::new(),
+                threaded: Vec::new(),
                 scrut: Box::new(RustExpr::Local {
                     id: 0,
                     name: "xs".to_owned(),
@@ -1522,5 +1588,156 @@ mod tests {
         func.write_to(&mut out);
         assert!(!out.contains(".clone()"));
         assert!(out.contains("let ih = __apollo_rec_0(*t);"));
+    }
+
+    fn threaded_fixture(list_ty: &RustType) -> (Vec<(RustParam, RustExpr)>, RustExpr) {
+        let local = |id: usize, name: &str| RustExpr::Local {
+            id,
+            name: name.to_owned(),
+        };
+        let pair = |a, b| RustExpr::Tuple(Box::new(a), Box::new(b));
+        let call = |f, x| RustExpr::Call {
+            callee: Box::new(f),
+            args: vec![x],
+        };
+        let fn_ty = RustType::Callable {
+            kind: FnKind::Fn,
+            params: vec![RustType::Nat],
+            ret: Box::new(RustType::Nat),
+        };
+        let threaded: Vec<(RustParam, RustExpr)> = [
+            (10, list_ty.clone()),
+            (11, list_ty.clone()),
+            (12, fn_ty),
+            (13, RustType::Nat),
+            (14, list_ty.clone()),
+        ]
+        .into_iter()
+        .map(|(id, ty)| {
+            (
+                RustParam {
+                    id,
+                    name: format!("v{id}"),
+                    ty,
+                },
+                local(id + 10, &format!("a{id}")),
+            )
+        })
+        .collect();
+        let uses = pair(
+            pair(local(10, "v10"), local(10, "v10")),
+            pair(
+                pair(
+                    call(local(12, "v12"), local(13, "v13")),
+                    call(local(12, "v12"), local(13, "v13")),
+                ),
+                pair(local(14, "v14"), call(local(3, "ih"), local(1, "x"))),
+            ),
+        );
+        (threaded, uses)
+    }
+
+    #[test]
+    fn rec_data_match_threads_parameters_with_clones_and_closure_ih() {
+        let list_ty = RustType::Data {
+            name: "List".to_owned(),
+            args: vec![RustType::Named("A".to_owned())],
+        };
+        let (threaded, uses) = threaded_fixture(&list_ty);
+        let out = render_walk(list_ty, threaded, uses);
+        assert!(
+            out.contains(
+                "fn __apollo_rec_0<A: Clone>(scrut: List<A>, v10: List<A>, _v11: List<A>, v12: "
+            ),
+            "{out}"
+        );
+        assert!(out.contains("let ih = |__t0, __t1, __t2, __t3, __t4| __apollo_rec_0(*t, __t0, __t1, __t2, __t3, __t4);"), "{out}");
+        assert!(
+            out.contains("((v10.clone(), v10), ((v12(v13), v12(v13)), (v14, ih(x))))"),
+            "{out}"
+        );
+        assert!(
+            out.contains("__apollo_rec_0(xs, a10, a11, a12, a13, a14)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rec_data_match_adds_no_clone_bound_for_single_threaded_use() {
+        let list_ty = RustType::Data {
+            name: "List".to_owned(),
+            args: vec![RustType::Named("A".to_owned())],
+        };
+        let param = RustParam {
+            id: 10,
+            name: "v10".to_owned(),
+            ty: list_ty.clone(),
+        };
+        let arg = RustExpr::Local {
+            id: 20,
+            name: "a10".to_owned(),
+        };
+        let body = RustExpr::Local {
+            id: 10,
+            name: "v10".to_owned(),
+        };
+        let out = render_walk(list_ty, vec![(param, arg)], body);
+        assert!(
+            out.contains("fn __apollo_rec_0<A>(scrut: List<A>, v10: List<A>)"),
+            "{out}"
+        );
+    }
+
+    fn render_walk(
+        list_ty: RustType,
+        threaded: Vec<(RustParam, RustExpr)>,
+        uses: RustExpr,
+    ) -> String {
+        use super::{RustMatchPat, RustPatBinder, RustRecArm};
+
+        let mut func = RustFn {
+            name: "walk".to_owned(),
+            type_params: vec!["A".to_owned()],
+            clone_bounds: BTreeSet::new(),
+            params: Vec::new(),
+            ret_ty: RustType::Nat,
+            body: RustExpr::RecDataMatch {
+                helper_name: "__apollo_rec_0".to_owned(),
+                type_params: vec!["A".to_owned()],
+                clone_bounds: BTreeSet::new(),
+                scrut_ty: list_ty.clone(),
+                ret_ty: RustType::Nat,
+                captures: Vec::new(),
+                threaded,
+                scrut: Box::new(RustExpr::Local {
+                    id: 0,
+                    name: "xs".to_owned(),
+                }),
+                arms: vec![RustRecArm {
+                    pat: RustMatchPat::Enum {
+                        enum_name: "List".to_owned(),
+                        variant_name: "Cons".to_owned(),
+                        binders: vec![
+                            RustPatBinder {
+                                id: 1,
+                                name: "x".to_owned(),
+                                ty: RustType::Nat,
+                            },
+                            RustPatBinder {
+                                id: 2,
+                                name: "t".to_owned(),
+                                ty: list_ty,
+                            },
+                        ],
+                    },
+                    rec_bindings: vec![(3, "ih".to_owned(), 2, "t".to_owned())],
+                    body: uses,
+                }],
+            },
+        };
+        func.finalize_ownership();
+        let mut out = String::new();
+        func.write_to(&mut out);
+        out
     }
 }

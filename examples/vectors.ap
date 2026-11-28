@@ -1,0 +1,66 @@
+enum Vec(0 A: Type 0) : (0 n: Nat) {
+    Nil : Vec(A, zero),
+    Cons(0 m: Nat, ω head: A, ω tail: Vec(A, m)) : Vec(A, succ(m)),
+}
+
+fn head(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -> A {
+    match v {
+        Vec::Cons(_, h, _) => h,
+    }
+}
+
+fn tail(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -> Vec(A, n) {
+    match v {
+        Vec::Cons(_, _, t) => t,
+    }
+}
+
+fn append(0 A: Type 0, 0 n: Nat, 0 m: Nat, 1 xs: Vec(A, n), ω ys: Vec(A, m)) -> Vec(A, n + m) {
+    match xs {
+        Vec::Nil => ys,
+        Vec::Cons(_, h, _, ih) => Vec::Cons(_, h, ih),
+    }
+}
+
+fn map(0 A: Type 0, 0 B: Type 0, 0 n: Nat, ω f: (1 _: A) -> B, 1 xs: Vec(A, n)) -> Vec(B, n) {
+    match xs {
+        Vec::Nil => Vec::Nil,
+        Vec::Cons(_, h, _, ih) => Vec::Cons(_, f(h), ih),
+    }
+}
+
+fn zip(0 A: Type 0, 0 B: Type 0, 0 n: Nat, ω xs: Vec(A, n), ω ys: Vec(B, n))
+    -> Vec(Sigma(1 _: A, B), n) {
+    match xs {
+        Vec::Nil => Vec::Nil,
+        Vec::Cons(_, a, _, ih) => match ys {
+            Vec::Cons(_, b, rest) => Vec::Cons(_, (a, b), ih(rest)),
+        },
+    }
+}
+
+fn length(0 A: Type 0, 0 n: Nat, ω v: Vec(A, n)) -> Nat {
+    match v {
+        Vec::Nil => zero,
+        Vec::Cons(_, _, _, ih) => succ(ih),
+    }
+}
+
+fn replicate(0 A: Type 0, ω n: Nat, ω x: A) -> Vec(A, n) {
+    match n as |k| Vec(A, k) {
+        zero => Vec::Nil,
+        succ(_, ih) => Vec::Cons(_, x, ih),
+    }
+}
+
+theorem length_replicate(0 A: Type 0, 0 n: Nat, 0 x: A)
+    -> Path(_ => Nat, length(A, n, replicate(A, n, x)), n) {
+    match n as |k| Path(_ => Nat, length(A, k, replicate(A, k, x)), k) {
+        zero => <i> zero,
+        succ(_, ih) => <i> succ(ih @ i),
+    }
+}
+
+fn pair(0 A: Type 0, ω x: A, ω y: A) -> Vec(A, succ(succ(zero))) {
+    Vec::Cons(_, x, Vec::Cons(_, y, Vec::Nil))
+}

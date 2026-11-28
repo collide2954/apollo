@@ -5,6 +5,8 @@ This project uses Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-11-28
+
 ### Added
 
 - Add indexed inductive families with index telescopes, constructor result indices, and index-aware eliminators in `apollo-kernel`.

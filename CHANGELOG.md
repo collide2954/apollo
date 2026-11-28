@@ -5,6 +5,25 @@ This project uses Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Add indexed inductive families with index telescopes, constructor result indices, and index-aware eliminators in `apollo-kernel`.
+- Add the `enum Name(params) : (indices)` syntax, variant result types, and multi-binder `as` motives in `apollo-syntax`.
+- Add automatic motive generalization, absurd arm filling, and context generalization in `apollo-elab`.
+- Add `_` holes for erased constructor fields, solved from expected types and argument types.
+- Add dead branch detection in `apollo-kernel` so that impossible arms do not count in the usage join.
+- Add index erasure, `unreachable!()` absurd arms, and threaded helper parameters in `apollo-codegen`.
+- Add `examples/vectors.ap`, `docs/indexed-families.md`, and the `vectors` playground preset.
+
+### Changed
+
+- Scale branch usage by `ω` only when the branch uses an induction hypothesis.
+
+### Fixed
+
+- Close 16 mutation test gaps in `apollo-auto` and HIT branch checks, and bound congruence closure.
+- Remove the parentheses around boxed field moves in extracted match arms.
+
 ## [0.12.0] - 2026-11-28
 
 ### Added

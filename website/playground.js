@@ -256,6 +256,50 @@ fn sum_upair(1 p: UPair(Nat)) -> Nat {
 }
 `,
   },
+  vectors: {
+    label: "Length-Indexed Vectors",
+    code: `// The index n tracks the length. head and tail need no Nil arm.
+enum Vec(0 A: Type 0) : (0 n: Nat) {
+    Nil : Vec(A, zero),
+    Cons(0 m: Nat, ω head: A, ω tail: Vec(A, m)) : Vec(A, succ(m)),
+}
+
+fn head(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -> A {
+    match v {
+        Vec::Cons(_, h, _) => h,
+    }
+}
+
+fn tail(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -> Vec(A, n) {
+    match v {
+        Vec::Cons(_, _, t) => t,
+    }
+}
+
+// The result length is n + m, and + computes on the first argument.
+fn append(0 A: Type 0, 0 n: Nat, 0 m: Nat, 1 xs: Vec(A, n), ω ys: Vec(A, m)) -> Vec(A, n + m) {
+    match xs {
+        Vec::Nil => ys,
+        Vec::Cons(_, h, _, ih) => Vec::Cons(_, h, ih),
+    }
+}
+
+// Both vectors have length n, so the inner match needs no Nil arm.
+fn zip(0 A: Type 0, 0 B: Type 0, 0 n: Nat, ω xs: Vec(A, n), ω ys: Vec(B, n))
+    -> Vec(Sigma(1 _: A, B), n) {
+    match xs {
+        Vec::Nil => Vec::Nil,
+        Vec::Cons(_, a, _, ih) => match ys {
+            Vec::Cons(_, b, rest) => Vec::Cons(_, (a, b), ih(rest)),
+        },
+    }
+}
+
+fn pair(0 A: Type 0, ω x: A, ω y: A) -> Vec(A, succ(succ(zero))) {
+    Vec::Cons(_, x, Vec::Cons(_, y, Vec::Nil))
+}
+`,
+  },
 };
 
 function encodeBase64Url(text) {

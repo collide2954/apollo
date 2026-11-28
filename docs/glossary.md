@@ -27,6 +27,11 @@ Use these exact terms consistently in all documentation files.
 - **Proof Forest**: A record of the reason for each e-graph merge that lets a tactic rebuild a proof term.
 - **Normal Form**: A sorted sum of atoms plus a constant that the `auto` tactic gives to each `Nat` sum.
 - **Tactic**: A procedure in the elaborator that builds a proof term for a goal.
+- **Indexed Family**: An inductive type whose index arguments can change from constructor to constructor.
+- **Index**: An erased type argument of an indexed family that each constructor sets for its result.
+- **Motive**: The type family that an eliminator uses to type each branch and the result.
+- **Generalization**: The step that replaces index variables and dependent locals with motive binders.
+- **Absurd Arm**: A match arm whose motive gives Unit, so that the elaborator can fill it.
 
 ## Architecture Terms
 

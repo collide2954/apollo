@@ -42,7 +42,7 @@ Extract verified `#![no_std]` Rust code from the data type example:
 cargo run -p apollo-cli -- build examples/data.ap
 ```
 
-You can also build `examples/auto.ap`, `examples/hits.ap`, `examples/univalence.ap`, `examples/arithmetic.ap`, and `examples/extractable.ap`.
+You can also build `examples/vectors.ap`, `examples/auto.ap`, `examples/hits.ap`, `examples/univalence.ap`, `examples/arithmetic.ap`, and `examples/extractable.ap`.
 
 Prove a goal with the built-in `auto` tactic:
 
@@ -53,6 +53,24 @@ theorem add_comm(0 a: Nat, 0 b: Nat) -> Path(_ => Nat, a + b, b + a) {
 ```
 
 Refer to `docs/proof-automation.md` for the decision procedure and its limits.
+
+Declare a length-indexed vector and match on it without a motive:
+
+```apollo
+enum Vec(0 A: Type 0) : (0 n: Nat) {
+    Nil : Vec(A, zero),
+    Cons(0 m: Nat, ω head: A, ω tail: Vec(A, m)) : Vec(A, succ(m)),
+}
+
+fn head(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -> A {
+    match v {
+        Vec::Cons(_, h, _) => h,
+    }
+}
+```
+
+The `Nil` arm cannot occur, so you can leave it out.
+Refer to `docs/indexed-families.md` for holes, generalization, and extraction.
 
 ## Documentation
 

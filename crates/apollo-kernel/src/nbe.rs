@@ -278,7 +278,7 @@ pub enum Neutral {
     DataElim {
         id: InductiveId,
         params: Vec<Value>,
-        motive: Closure,
+        motive: MultiClosure,
         branches: Vec<MultiClosure>,
         scrut: Arc<Self>,
     },
@@ -678,7 +678,7 @@ fn eval_data_term(
             for &p in params {
                 param_vals.push(eval(arena, env, p)?);
             }
-            let motive_cl = Closure::new(env.to_vec(), *motive);
+            let motive_cl = MultiClosure::new(env.to_vec(), *motive);
             let branch_cls: Vec<MultiClosure> = branches
                 .iter()
                 .map(|&b| MultiClosure::new(env.to_vec(), b))
@@ -694,7 +694,7 @@ pub(crate) fn eval_data_elim(
     arena: &TermArena,
     id: InductiveId,
     params: &[Value],
-    motive: &Closure,
+    motive: &MultiClosure,
     branches: &[MultiClosure],
     scrut: Value,
 ) -> Result<Value, EvalError> {
@@ -1358,12 +1358,24 @@ fn branch_vars(depth: u32, arity: u32, is_path: bool) -> Vec<Value> {
     vars
 }
 
+fn motive_vars(arena: &TermArena, id: InductiveId, depth: u32) -> Vec<Value> {
+    let indices = arena.get_inductive(id).map_or(0, |d| d.indices.len());
+    (depth..)
+        .take(indices + 1)
+        .map(|level| Value::var(DeBruijnLevel(level)))
+        .collect()
+}
+
+fn width(vars: &[Value]) -> u32 {
+    u32::try_from(vars.len()).unwrap_or(u32::MAX)
+}
+
 fn quote_data_elim(
     arena: &mut TermArena,
     depth: u32,
     id: InductiveId,
     params: &[Value],
-    motive: &Closure,
+    motive: &MultiClosure,
     branches: &[MultiClosure],
     scrut: &Neutral,
 ) -> Result<TermId, EvalError> {
@@ -1371,8 +1383,9 @@ fn quote_data_elim(
     for p in params {
         param_ids.push(quote(arena, depth, p)?);
     }
-    let m_val = motive.apply(arena, Value::var(DeBruijnLevel(depth)))?;
-    let m_id = quote(arena, depth + 1, &m_val)?;
+    let m_vars = motive_vars(arena, id, depth);
+    let m_val = motive.apply_many(arena, &m_vars)?;
+    let m_id = quote(arena, depth + width(&m_vars), &m_val)?;
     let specs: Vec<(u32, bool)> = arena.get_inductive(id).map_or_else(Vec::new, |decl| {
         decl.ctors
             .iter()
@@ -1811,7 +1824,7 @@ fn conv_neutral_inductive(
 type DataElimParts<'a> = (
     InductiveId,
     &'a [Value],
-    &'a Closure,
+    &'a MultiClosure,
     &'a [MultiClosure],
     &'a Neutral,
 );
@@ -1828,8 +1841,13 @@ fn conv_data_elim(
         || b1.len() != b2.len()
         || !conv_neutral(arena, depth, s1, s2)?
         || !conv_slice(arena, depth, p1, p2)?
-        || !conv_closures(arena, depth, Value::var(DeBruijnLevel(depth)), m1, m2)?
     {
+        return Ok(false);
+    }
+    let m_vars = motive_vars(arena, i1, depth);
+    let mv1 = m1.apply_many(arena, &m_vars)?;
+    let mv2 = m2.apply_many(arena, &m_vars)?;
+    if !conv(arena, depth + width(&m_vars), &mv1, &mv2)? {
         return Ok(false);
     }
     let specs: Vec<(u32, bool)> = arena.get_inductive(i1).map_or_else(Vec::new, |decl| {
@@ -2699,62 +2717,35 @@ mod tests {
         let v0 = arena.var(Index(0));
         let v1 = arena.var(Index(1));
 
-        let opt_id = check_and_define_inductive(
-            &mut arena,
-            InductiveDecl {
-                params: vec![ParamDecl {
-                    mult: Multiplicity::Zero,
-                    ty: u0,
-                }],
-                level: Level::constant(0),
-                ctors: vec![
-                    CtorDecl {
-                        fields: Vec::new(),
-                        boundary: None,
-                    },
-                    CtorDecl {
-                        fields: vec![FieldDecl {
-                            mult: Multiplicity::One,
-                            ty: v0,
-                            is_recursive: false,
-                        }],
-                        boundary: None,
-                    },
-                ],
-            },
-        );
+        let field = |ty| FieldDecl {
+            mult: Multiplicity::One,
+            ty,
+            is_recursive: false,
+        };
+        let generic = |fields| InductiveDecl {
+            params: vec![ParamDecl {
+                mult: Multiplicity::Zero,
+                ty: u0,
+            }],
+            indices: Vec::new(),
+            level: Level::constant(0),
+            ctors: vec![
+                CtorDecl {
+                    fields: Vec::new(),
+                    indices: Vec::new(),
+                    boundary: None,
+                },
+                CtorDecl {
+                    fields,
+                    indices: Vec::new(),
+                    boundary: None,
+                },
+            ],
+        };
+        let opt_id = check_and_define_inductive(&mut arena, generic(vec![field(v0)]));
         let self_list = arena.data(InductiveId(1), vec![v1]);
-        let list_id = check_and_define_inductive(
-            &mut arena,
-            InductiveDecl {
-                params: vec![ParamDecl {
-                    mult: Multiplicity::Zero,
-                    ty: u0,
-                }],
-                level: Level::constant(0),
-                ctors: vec![
-                    CtorDecl {
-                        fields: Vec::new(),
-                        boundary: None,
-                    },
-                    CtorDecl {
-                        fields: vec![
-                            FieldDecl {
-                                mult: Multiplicity::One,
-                                ty: v0,
-                                is_recursive: false,
-                            },
-                            FieldDecl {
-                                mult: Multiplicity::One,
-                                ty: self_list,
-                                is_recursive: false,
-                            },
-                        ],
-                        boundary: None,
-                    },
-                ],
-            },
-        );
+        let list_id =
+            check_and_define_inductive(&mut arena, generic(vec![field(v0), field(self_list)]));
         assert!(opt_id.is_ok() && list_id.is_ok());
         let (Ok(opt_id), Ok(list_id)) = (opt_id, list_id) else {
             return;
@@ -2818,10 +2809,12 @@ mod tests {
                     mult: Multiplicity::Zero,
                     ty: u0,
                 }],
+                indices: Vec::new(),
                 level: Level::constant(0),
                 ctors: vec![
                     CtorDecl {
                         fields: Vec::new(),
+                        indices: Vec::new(),
                         boundary: None,
                     },
                     CtorDecl {
@@ -2837,6 +2830,7 @@ mod tests {
                                 is_recursive: false,
                             },
                         ],
+                        indices: Vec::new(),
                         boundary: None,
                     },
                 ],
@@ -2907,14 +2901,17 @@ mod tests {
         let right = arena.ctor(id, 0, Vec::new(), vec![v0, v1]);
         arena.push_inductive_raw(InductiveDecl {
             params: Vec::new(),
+            indices: Vec::new(),
             level: Level::constant(0),
             ctors: vec![
                 CtorDecl {
                     fields: vec![field.clone(), field.clone()],
+                    indices: Vec::new(),
                     boundary: None,
                 },
                 CtorDecl {
                     fields: vec![field.clone(), field],
+                    indices: Vec::new(),
                     boundary: Some(PathBoundary { left, right }),
                 },
             ],

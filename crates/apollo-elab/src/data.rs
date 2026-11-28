@@ -125,6 +125,7 @@ impl Elaborator {
         Ok((
             InductiveDecl {
                 params,
+                indices: Vec::new(),
                 level,
                 ctors,
             },
@@ -190,6 +191,7 @@ impl Elaborator {
             }
             ctors.push(CtorDecl {
                 fields,
+                indices: Vec::new(),
                 boundary: None,
             });
             checked_ctors.push(CheckedCtor {

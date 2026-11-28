@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::check::{Ctx, TypeError, check, check_is_type};
+use crate::check::{Ctx, TypeError, check, check_is_type, check_telescope};
 use crate::level::Level;
 use crate::multiplicity::Multiplicity;
 use crate::nbe::{Value, eval, quote};
@@ -44,6 +44,7 @@ pub struct PathBoundary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CtorDecl {
     pub fields: Vec<FieldDecl>,
+    pub indices: Vec<TermId>,
     pub boundary: Option<PathBoundary>,
 }
 
@@ -72,6 +73,7 @@ impl CtorDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InductiveDecl {
     pub params: Vec<ParamDecl>,
+    pub indices: Vec<ParamDecl>,
     pub level: Level,
     pub ctors: Vec<CtorDecl>,
 }
@@ -217,24 +219,29 @@ fn is_uniform_self_rec(
     arena: &TermArena,
     norm_ty: TermId,
     self_id: InductiveId,
-    param_count: usize,
+    decl: &InductiveDecl,
     depth: u32,
 ) -> bool {
-    let Some(Term::Data { id, params }) = arena.get(norm_ty) else {
+    let Some(Term::Data { id, params: args }) = arena.get(norm_ty) else {
         return false;
     };
-    if *id != self_id || params.len() != param_count {
+    if *id != self_id || args.len() != decl.params.len() + decl.indices.len() {
         return false;
     }
-    params.iter().enumerate().all(|(i, &p_id)| {
-        let Ok(lvl) = u32::try_from(i) else {
-            return false;
-        };
-        let Some(expected_idx) = DeBruijnLevel(lvl).to_index(depth) else {
-            return false;
-        };
-        matches!(arena.get(p_id), Some(Term::Var(idx)) if *idx == expected_idx)
-    })
+    let (params, indices) = args.split_at(decl.params.len());
+    let indices_positive = indices
+        .iter()
+        .all(|&i| !term_mentions_inductive(arena, i, self_id));
+    indices_positive
+        && params.iter().enumerate().all(|(i, &p_id)| {
+            let Ok(lvl) = u32::try_from(i) else {
+                return false;
+            };
+            let Some(expected_idx) = DeBruijnLevel(lvl).to_index(depth) else {
+                return false;
+            };
+            matches!(arena.get(p_id), Some(Term::Var(idx)) if *idx == expected_idx)
+        })
 }
 
 pub fn check_and_define_inductive(
@@ -244,6 +251,7 @@ pub fn check_and_define_inductive(
     let self_id = arena.next_inductive_id();
     let placeholder = InductiveDecl {
         params: decl.params.clone(),
+        indices: decl.indices.clone(),
         level: decl.level.clone(),
         ctors: Vec::new(),
     };
@@ -256,6 +264,7 @@ pub fn check_and_define_inductive(
                 self_id,
                 InductiveDecl {
                     params: decl.params,
+                    indices: decl.indices,
                     level: decl.level,
                     ctors: checked_ctors,
                 },
@@ -310,6 +319,17 @@ fn validate_path_boundaries(
     Ok(())
 }
 
+fn check_ctor_indices(
+    arena: &TermArena,
+    ctx: &mut Ctx,
+    decl: &InductiveDecl,
+    param_vars: &[Value],
+    indices: &[TermId],
+) -> Result<(), TypeError> {
+    let _ = check_telescope(arena, ctx, &decl.indices, indices, param_vars.to_vec())?;
+    Ok(())
+}
+
 fn validate_inductive(
     arena: &mut TermArena,
     self_id: InductiveId,
@@ -323,9 +343,20 @@ fn validate_inductive(
         param_vars.push(ctx.push(param_val));
     }
 
-    let param_count = decl.params.len();
+    for index in &decl.indices {
+        let _ = check_is_type(arena, &mut ctx, index.ty)?;
+        let index_val = eval(arena, ctx.env(), index.ty)?;
+        let _ = ctx.push(index_val);
+    }
+    for _ in &decl.indices {
+        ctx.pop();
+    }
+
     let mut checked_ctors = Vec::with_capacity(decl.ctors.len());
     for ctor in &decl.ctors {
+        if ctor.is_path() && !decl.indices.is_empty() {
+            return Err(TypeError::IndexedPathCtor);
+        }
         let mut checked_fields = Vec::with_capacity(ctor.fields.len());
         for field in &ctor.fields {
             let field_lvl = check_is_type(arena, &mut ctx, field.ty)?;
@@ -335,7 +366,7 @@ fn validate_inductive(
             let ty_val = eval(arena, ctx.env(), field.ty)?;
             let depth = ctx.depth();
             let norm_ty = quote(arena, depth, &ty_val)?;
-            let is_recursive = if is_uniform_self_rec(arena, norm_ty, self_id, param_count, depth) {
+            let is_recursive = if is_uniform_self_rec(arena, norm_ty, self_id, decl, depth) {
                 true
             } else if term_mentions_inductive(arena, norm_ty, self_id) {
                 return Err(TypeError::NonStrictlyPositive);
@@ -349,11 +380,14 @@ fn validate_inductive(
             });
             let _ = ctx.push(ty_val);
         }
+        let indices_res = check_ctor_indices(arena, &mut ctx, decl, &param_vars, &ctor.indices);
         for _ in 0..ctor.fields.len() {
             ctx.pop();
         }
+        indices_res?;
         checked_ctors.push(CtorDecl {
             fields: checked_fields,
+            indices: ctor.indices.clone(),
             boundary: ctor.boundary,
         });
     }
@@ -363,6 +397,7 @@ fn validate_inductive(
             self_id,
             InductiveDecl {
                 params: decl.params.clone(),
+                indices: Vec::new(),
                 level: decl.level.clone(),
                 ctors: checked_ctors.clone(),
             },
@@ -394,10 +429,12 @@ mod tests {
                 mult: Multiplicity::Zero,
                 ty: u0,
             }],
+            indices: Vec::new(),
             level: Level::zero(),
             ctors: vec![
                 CtorDecl {
                     fields: Vec::new(),
+                    indices: Vec::new(),
                     boundary: None,
                 },
                 CtorDecl {
@@ -406,6 +443,7 @@ mod tests {
                         ty: v0,
                         is_recursive: false,
                     }],
+                    indices: Vec::new(),
                     boundary: None,
                 },
             ],
@@ -426,10 +464,12 @@ mod tests {
                 mult: Multiplicity::Zero,
                 ty: u0,
             }],
+            indices: Vec::new(),
             level: Level::zero(),
             ctors: vec![
                 CtorDecl {
                     fields: Vec::new(),
+                    indices: Vec::new(),
                     boundary: None,
                 },
                 CtorDecl {
@@ -445,6 +485,7 @@ mod tests {
                             is_recursive: false,
                         },
                     ],
+                    indices: Vec::new(),
                     boundary: None,
                 },
             ],
@@ -467,10 +508,12 @@ mod tests {
                 mult: Multiplicity::Zero,
                 ty: u0,
             }],
+            indices: Vec::new(),
             level: Level::zero(),
             ctors: vec![
                 CtorDecl {
                     fields: Vec::new(),
+                    indices: Vec::new(),
                     boundary: None,
                 },
                 CtorDecl {
@@ -491,6 +534,7 @@ mod tests {
                             is_recursive: false,
                         },
                     ],
+                    indices: Vec::new(),
                     boundary: None,
                 },
             ],
@@ -525,6 +569,7 @@ mod tests {
                 mult: Multiplicity::Zero,
                 ty: u0,
             }],
+            indices: Vec::new(),
             level: Level::zero(),
             ctors: vec![CtorDecl {
                 fields: vec![
@@ -539,6 +584,7 @@ mod tests {
                         is_recursive: false,
                     },
                 ],
+                indices: Vec::new(),
                 boundary: None,
             }],
         };
@@ -571,6 +617,7 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::zero(),
                 ctors: Vec::new(),
             },
@@ -612,6 +659,7 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::zero(),
                 ctors: vec![CtorDecl {
                     fields: vec![
@@ -626,6 +674,7 @@ mod tests {
                             is_recursive: false,
                         },
                     ],
+                    indices: Vec::new(),
                     boundary: None,
                 }],
             },
@@ -765,6 +814,7 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::zero(),
                 ctors: vec![CtorDecl {
                     fields: vec![FieldDecl {
@@ -772,6 +822,7 @@ mod tests {
                         ty: neg_field,
                         is_recursive: false,
                     }],
+                    indices: Vec::new(),
                     boundary: None,
                 }],
             },
@@ -789,6 +840,7 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::zero(),
                 ctors: vec![CtorDecl {
                     fields: vec![FieldDecl {
@@ -796,6 +848,7 @@ mod tests {
                         ty: disguised,
                         is_recursive: false,
                     }],
+                    indices: Vec::new(),
                     boundary: None,
                 }],
             },
@@ -808,6 +861,7 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::zero(),
                 ctors: vec![CtorDecl {
                     fields: vec![FieldDecl {
@@ -815,6 +869,7 @@ mod tests {
                         ty: u0,
                         is_recursive: false,
                     }],
+                    indices: Vec::new(),
                     boundary: None,
                 }],
             },
@@ -832,6 +887,7 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::zero().succ(),
                 ctors: vec![CtorDecl {
                     fields: vec![FieldDecl {
@@ -839,6 +895,7 @@ mod tests {
                         ty: u0,
                         is_recursive: false,
                     }],
+                    indices: Vec::new(),
                     boundary: None,
                 }],
             },
@@ -970,6 +1027,7 @@ mod tests {
                     mult: Multiplicity::Zero,
                     ty: u0,
                 }],
+                indices: Vec::new(),
                 level: Level::constant(0),
                 ctors: vec![CtorDecl {
                     fields: vec![FieldDecl {
@@ -977,6 +1035,7 @@ mod tests {
                         ty: opt_a,
                         is_recursive: false,
                     }],
+                    indices: Vec::new(),
                     boundary: None,
                 }],
             },
@@ -1032,6 +1091,20 @@ mod tests {
         assert!(!term_mentions_inductive(&arena, h_none, target));
     }
 
+    fn circle_decl(left: TermId, right: TermId) -> InductiveDecl {
+        let ctor = |boundary| CtorDecl {
+            fields: Vec::new(),
+            indices: Vec::new(),
+            boundary,
+        };
+        InductiveDecl {
+            params: Vec::new(),
+            indices: Vec::new(),
+            level: Level::zero(),
+            ctors: vec![ctor(None), ctor(Some(PathBoundary { left, right }))],
+        }
+    }
+
     #[test]
     fn checks_circle_s1_upair_and_rejects_bad_hit_boundaries() {
         let mut arena = TermArena::new();
@@ -1048,26 +1121,7 @@ mod tests {
         // Circle S1 { Base, Loop(<i>) = Base .. Base }
         let s1_id = arena.next_inductive_id();
         let s1_base = arena.ctor(s1_id, 0, Vec::new(), Vec::new());
-        let s1_res = check_and_define_inductive(
-            &mut arena,
-            InductiveDecl {
-                params: Vec::new(),
-                level: Level::zero(),
-                ctors: vec![
-                    CtorDecl {
-                        fields: Vec::new(),
-                        boundary: None,
-                    },
-                    CtorDecl {
-                        fields: Vec::new(),
-                        boundary: Some(PathBoundary {
-                            left: s1_base,
-                            right: s1_base,
-                        }),
-                    },
-                ],
-            },
-        );
+        let s1_res = check_and_define_inductive(&mut arena, circle_decl(s1_base, s1_base));
         assert_eq!(s1_res, Ok(s1_id));
         let s1_ty = arena.data(s1_id, Vec::new());
 
@@ -1124,23 +1178,7 @@ mod tests {
         let bad_b = arena.ctor(bad_hit_id, 0, Vec::new(), Vec::new());
         let bad_l = arena.ctor(bad_hit_id, 1, Vec::new(), vec![d0]);
         for (l, r) in [(bad_l, bad_b), (bad_b, bad_l)] {
-            let cyc = check_and_define_inductive(
-                &mut arena,
-                InductiveDecl {
-                    params: Vec::new(),
-                    level: Level::zero(),
-                    ctors: vec![
-                        CtorDecl {
-                            fields: Vec::new(),
-                            boundary: None,
-                        },
-                        CtorDecl {
-                            fields: Vec::new(),
-                            boundary: Some(PathBoundary { left: l, right: r }),
-                        },
-                    ],
-                },
-            );
+            let cyc = check_and_define_inductive(&mut arena, circle_decl(l, r));
             assert_eq!(cyc, Err(TypeError::HitBoundaryMismatch));
             assert_eq!(arena.next_inductive_id(), bad_hit_id);
         }
@@ -1168,6 +1206,7 @@ mod tests {
                     mult: Multiplicity::Zero,
                     ty: u0,
                 }],
+                indices: Vec::new(),
                 level: Level::zero(),
                 ctors: vec![
                     CtorDecl {
@@ -1183,6 +1222,7 @@ mod tests {
                                 is_recursive: false,
                             },
                         ],
+                        indices: Vec::new(),
                         boundary: None,
                     },
                     CtorDecl {
@@ -1198,6 +1238,7 @@ mod tests {
                                 is_recursive: false,
                             },
                         ],
+                        indices: Vec::new(),
                         boundary: Some(PathBoundary {
                             left: pair_ab,
                             right: pair_ba,
@@ -1221,6 +1262,275 @@ mod tests {
         }
     }
 
+    // Vec(0 A: Type 0) : (0 n: Nat) { Nil : Vec(A, 0), Cons(0 m: Nat, ω h: A, ω t: Vec(A, m)) : Vec(A, succ(m)) }
+    fn define_vec(arena: &mut TermArena) -> Result<InductiveId, TypeError> {
+        let u0 = arena.universe(Level::zero());
+        let nat = arena.nat();
+        let zero = arena.zero();
+        let [v1, v2] = [1, 2].map(|i| arena.var(Index(i)));
+        let vec_id = arena.next_inductive_id();
+        let tail_ty = arena.data(vec_id, vec![v2, v1]);
+        let succ_m = arena.succ(v2);
+        check_and_define_inductive(
+            arena,
+            InductiveDecl {
+                params: vec![ParamDecl {
+                    mult: Multiplicity::Zero,
+                    ty: u0,
+                }],
+                indices: vec![ParamDecl {
+                    mult: Multiplicity::Zero,
+                    ty: nat,
+                }],
+                level: Level::zero(),
+                ctors: vec![
+                    CtorDecl {
+                        fields: Vec::new(),
+                        indices: vec![zero],
+                        boundary: None,
+                    },
+                    CtorDecl {
+                        fields: vec![
+                            FieldDecl {
+                                mult: Multiplicity::Zero,
+                                ty: nat,
+                                is_recursive: false,
+                            },
+                            FieldDecl {
+                                mult: Multiplicity::Many,
+                                ty: v1,
+                                is_recursive: false,
+                            },
+                            FieldDecl {
+                                mult: Multiplicity::Many,
+                                ty: tail_ty,
+                                is_recursive: false,
+                            },
+                        ],
+                        indices: vec![succ_m],
+                        boundary: None,
+                    },
+                ],
+            },
+        )
+    }
+
+    #[test]
+    fn checks_vectors_indexed_by_length_through_constructors_and_eliminators() {
+        let mut arena = TermArena::new();
+        let vec_res = define_vec(&mut arena);
+        assert_eq!(vec_res, Ok(InductiveId(0)));
+        let vec_id = InductiveId(0);
+        assert!(
+            arena
+                .get_inductive(vec_id)
+                .is_some_and(|d| d.ctors[1].fields[2].is_recursive)
+        );
+        let nat = arena.nat();
+        let bool_ty = arena.bool_ty();
+        let zero = arena.zero();
+        let one = arena.succ(zero);
+        let [v0, v1, v2, v3] = [0, 1, 2, 3].map(|i| arena.var(Index(i)));
+
+        let nil = arena.ctor(vec_id, 0, vec![nat], Vec::new());
+        let single = arena.ctor(vec_id, 1, vec![nat], vec![zero, zero, nil]);
+        let vec_nat_0 = arena.data(vec_id, vec![nat, zero]);
+        let vec_nat_1 = arena.data(vec_id, vec![nat, one]);
+        assert_eq!(check_closed(&arena, nil, vec_nat_0), Ok(()));
+        assert_eq!(check_closed(&arena, single, vec_nat_1), Ok(()));
+        assert_eq!(
+            check_closed(&arena, single, vec_nat_0),
+            Err(TypeError::TypeMismatch)
+        );
+        let short = arena.data(vec_id, vec![nat]);
+        let u0 = arena.universe(Level::zero());
+        assert_eq!(
+            check_closed(&arena, short, u0),
+            Err(TypeError::ArityMismatch {
+                expected: 1,
+                actual: 0,
+            })
+        );
+
+        // length(0 n: Nat, ω v: Vec(Nat, n)) -> Nat
+        let vec_n = arena.data(vec_id, vec![nat, v0]);
+        let len_cod = arena.pi(Multiplicity::Many, vec_n, nat);
+        let len_ty = arena.pi(Multiplicity::Zero, nat, len_cod);
+        let succ_ih = arena.succ(v0);
+        let len_elim = arena.data_elim(vec_id, vec![nat], nat, vec![zero, succ_ih], v0);
+        let len_inner = arena.lam(Multiplicity::Many, len_elim);
+        let len_fn = arena.lam(Multiplicity::Zero, len_inner);
+        assert_eq!(check_closed(&arena, len_fn, len_ty), Ok(()));
+        let len_ann = arena.ann(len_fn, len_ty);
+        let len_one = arena.app(len_ann, one);
+        let len_single = arena.app(len_one, single);
+        assert_eq!(
+            eval(&arena, &[], len_single).and_then(|v| quote(&mut arena, 0, &v)),
+            Ok(one)
+        );
+
+        // copy(0 n: Nat, ω v: Vec(Nat, n), 0 b: Bool) -> Vec(Nat, n), with motive |k, w| Vec(Nat, k).
+        let outer_vec = arena.data(vec_id, vec![nat, v2]);
+        let copy_b = arena.pi(Multiplicity::Zero, bool_ty, outer_vec);
+        let copy_v = arena.pi(Multiplicity::Many, vec_n, copy_b);
+        let copy_ty = arena.pi(Multiplicity::Zero, nat, copy_v);
+        let motive = arena.data(vec_id, vec![nat, v1]);
+        let rebuilt = arena.ctor(vec_id, 1, vec![nat], vec![v3, v2, v0]);
+        for (nil_branch, cons_branch, expected) in [
+            (nil, rebuilt, Ok(())),
+            (nil, v0, Err(TypeError::TypeMismatch)),
+            (single, rebuilt, Err(TypeError::TypeMismatch)),
+        ] {
+            let elim =
+                arena.data_elim(vec_id, vec![nat], motive, vec![nil_branch, cons_branch], v1);
+            let l3 = arena.lam(Multiplicity::Zero, elim);
+            let l2 = arena.lam(Multiplicity::Many, l3);
+            let l1 = arena.lam(Multiplicity::Zero, l2);
+            assert_eq!(check_closed(&arena, l1, copy_ty), expected);
+        }
+
+        // The scrutinee must be a vector with the eliminator's parameters.
+        let opt_id = define_option(&mut arena);
+        let opt_nat = arena.data(opt_id, vec![nat]);
+        let vec_bool_n = arena.data(vec_id, vec![bool_ty, v0]);
+        for scrut_ty in [nat, opt_nat, vec_bool_n] {
+            let scrut_fn_ty = arena.pi(Multiplicity::Many, scrut_ty, nat);
+            let mistyped = arena.pi(Multiplicity::Zero, nat, scrut_fn_ty);
+            assert_eq!(
+                check_closed(&arena, len_fn, mistyped),
+                Err(TypeError::TypeMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn quotes_and_compares_neutral_indexed_eliminators() {
+        let mut arena = TermArena::new();
+        assert_eq!(define_vec(&mut arena), Ok(InductiveId(0)));
+        let vec_id = InductiveId(0);
+        let nat = arena.nat();
+        let bool_ty = arena.bool_ty();
+        let zero = arena.zero();
+        let v0 = arena.var(Index(0));
+        let v1 = arena.var(Index(1));
+        let succ_ih = arena.succ(v0);
+        let vec_k = arena.data(vec_id, vec![nat, v1]);
+        let elim_nat = arena.data_elim(vec_id, vec![nat], vec_k, vec![zero, succ_ih], v0);
+        let elim_bool = arena.data_elim(vec_id, vec![nat], bool_ty, vec![zero, succ_ih], v0);
+        let env = [Value::var(DeBruijnLevel(0)), Value::var(DeBruijnLevel(1))];
+        let (Ok(a), Ok(b)) = (eval(&arena, &env, elim_nat), eval(&arena, &env, elim_bool)) else {
+            return;
+        };
+        assert_eq!(quote(&mut arena, 2, &a), Ok(elim_nat));
+        assert_eq!(conv(&arena, 2, &a, &a), Ok(true));
+        assert_eq!(conv(&arena, 2, &a, &b), Ok(false));
+
+        // Motives |k, w| (ω y: Nat) -> Vec(Nat, y) and |k, w| (ω y: Nat) -> Vec(Nat, w) differ only
+        // when y is fresh past both motive binders.
+        let vec_y = arena.data(vec_id, vec![nat, v0]);
+        let vec_w = arena.data(vec_id, vec![nat, v1]);
+        let [by_y, by_w] = [vec_y, vec_w].map(|cod| {
+            let motive = arena.pi(Multiplicity::Many, nat, cod);
+            arena.data_elim(vec_id, vec![nat], motive, vec![zero, succ_ih], v0)
+        });
+        let env = [Value::var(DeBruijnLevel(0))];
+        let (Ok(y), Ok(w)) = (eval(&arena, &env, by_y), eval(&arena, &env, by_w)) else {
+            return;
+        };
+        assert_eq!(conv(&arena, 1, &y, &w), Ok(false));
+    }
+
+    #[test]
+    fn checks_index_telescopes_and_rejects_bad_indexed_declarations() {
+        let mut arena = TermArena::new();
+        let u0 = arena.universe(Level::zero());
+        let nat = arena.nat();
+        let unit = arena.unit();
+        let zero = arena.zero();
+        let b_true = arena.bool_true();
+        let v0 = arena.var(Index(0));
+        let decl = |indices: Vec<ParamDecl>, ctor_indices: Vec<TermId>, fields: Vec<FieldDecl>| {
+            InductiveDecl {
+                params: Vec::new(),
+                indices,
+                level: Level::zero(),
+                ctors: vec![CtorDecl {
+                    fields,
+                    indices: ctor_indices,
+                    boundary: None,
+                }],
+            }
+        };
+        let erased = |ty: TermId| ParamDecl {
+            mult: Multiplicity::Zero,
+            ty,
+        };
+
+        // Single : (0 T: Type 0, 0 x: T) { Mk : Single(Nat, 0) }
+        let single_id = arena.next_inductive_id();
+        let tele = vec![erased(u0), erased(v0)];
+        assert_eq!(
+            check_and_define_inductive(&mut arena, decl(tele.clone(), vec![nat, zero], Vec::new())),
+            Ok(single_id)
+        );
+        for (indices, err) in [
+            (
+                vec![nat],
+                TypeError::ArityMismatch {
+                    expected: 2,
+                    actual: 1,
+                },
+            ),
+            (vec![nat, b_true], TypeError::TypeMismatch),
+        ] {
+            let before = arena.next_inductive_id();
+            assert_eq!(
+                check_and_define_inductive(&mut arena, decl(tele.clone(), indices, Vec::new())),
+                Err(err)
+            );
+            assert_eq!(arena.next_inductive_id(), before);
+        }
+        assert_eq!(
+            check_and_define_inductive(
+                &mut arena,
+                decl(vec![erased(zero)], vec![zero], Vec::new())
+            ),
+            Err(TypeError::ExpectedUniverse)
+        );
+
+        // Bad : (0 T: Type 0) { Mk(ω x: Bad(Bad(Unit))) : Bad(Unit) } mentions itself in an index.
+        let bad_id = arena.next_inductive_id();
+        let bad_unit = arena.data(bad_id, vec![unit]);
+        let bad_nested = arena.data(bad_id, vec![bad_unit]);
+        let field = FieldDecl {
+            mult: Multiplicity::Many,
+            ty: bad_nested,
+            is_recursive: false,
+        };
+        assert_eq!(
+            check_and_define_inductive(&mut arena, decl(vec![erased(u0)], vec![unit], vec![field])),
+            Err(TypeError::NonStrictlyPositive)
+        );
+
+        // Indexed families cannot carry path constructors.
+        let path_id = arena.next_inductive_id();
+        let point = arena.ctor(path_id, 0, Vec::new(), Vec::new());
+        let mut with_path = decl(vec![erased(nat)], vec![zero], Vec::new());
+        with_path.ctors.push(CtorDecl {
+            fields: Vec::new(),
+            indices: vec![zero],
+            boundary: Some(PathBoundary {
+                left: point,
+                right: point,
+            }),
+        });
+        assert_eq!(
+            check_and_define_inductive(&mut arena, with_path),
+            Err(TypeError::IndexedPathCtor)
+        );
+        assert_ne!(TypeError::IndexedPathCtor.to_string(), "");
+    }
+
     #[test]
     fn restores_context_and_compares_hit_boundaries_at_field_depth() {
         let mut arena = TermArena::new();
@@ -1234,30 +1544,13 @@ mod tests {
         // Twist { Leaf, Turn(ω x: Twist, <i>) = x .. x }
         let tw_id = arena.next_inductive_id();
         let tw_ty = arena.data(tw_id, Vec::new());
-        let tw_res = check_and_define_inductive(
-            &mut arena,
-            InductiveDecl {
-                params: Vec::new(),
-                level: Level::zero(),
-                ctors: vec![
-                    CtorDecl {
-                        fields: Vec::new(),
-                        boundary: None,
-                    },
-                    CtorDecl {
-                        fields: vec![FieldDecl {
-                            mult: Multiplicity::Many,
-                            ty: tw_ty,
-                            is_recursive: false,
-                        }],
-                        boundary: Some(PathBoundary {
-                            left: v0,
-                            right: v0,
-                        }),
-                    },
-                ],
-            },
-        );
+        let mut twist = circle_decl(v0, v0);
+        twist.ctors[1].fields.push(FieldDecl {
+            mult: Multiplicity::Many,
+            ty: tw_ty,
+            is_recursive: false,
+        });
+        let tw_res = check_and_define_inductive(&mut arena, twist);
         assert_eq!(tw_res, Ok(tw_id));
         assert!(
             arena
@@ -1284,14 +1577,17 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::zero(),
                 ctors: vec![
                     CtorDecl {
                         fields: vec![nat_field.clone()],
+                        indices: Vec::new(),
                         boundary: None,
                     },
                     CtorDecl {
                         fields: vec![nat_field],
+                        indices: Vec::new(),
                         boundary: Some(PathBoundary {
                             left: base_x,
                             right: base_x,
@@ -1346,6 +1642,7 @@ mod tests {
                     mult: Multiplicity::Zero,
                     ty: u0,
                 }],
+                indices: Vec::new(),
                 level: Level::zero(),
                 ctors: vec![
                     CtorDecl {
@@ -1354,6 +1651,7 @@ mod tests {
                             ty: v0,
                             is_recursive: false,
                         }],
+                        indices: Vec::new(),
                         boundary: None,
                     },
                     CtorDecl {
@@ -1369,6 +1667,7 @@ mod tests {
                                 is_recursive: false,
                             },
                         ],
+                        indices: Vec::new(),
                         boundary: Some(PathBoundary {
                             left: v1,
                             right: v0,

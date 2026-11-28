@@ -327,6 +327,7 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::zero(),
                 ctors: vec![CtorDecl {
                     fields: vec![FieldDecl {
@@ -334,6 +335,7 @@ mod tests {
                         ty: nat,
                         is_recursive: false,
                     }],
+                    indices: Vec::new(),
                     boundary: None,
                 }],
             },

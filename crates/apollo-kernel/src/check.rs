@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cubical::{Cof, Dim, Face};
-use crate::inductive::{CtorDecl, InductiveId, PathBoundary};
+use crate::inductive::{CtorDecl, InductiveDecl, InductiveId, ParamDecl, PathBoundary};
 use crate::level::Level;
 use crate::multiplicity::{Multiplicity, UsageError, UsageVec};
 use crate::nbe::{
@@ -54,6 +54,7 @@ pub enum TypeError {
     VBoundaryMismatch,
     CannotInferVIn,
     HitBoundaryMismatch,
+    IndexedPathCtor,
 }
 
 impl From<EvalError> for TypeError {
@@ -126,6 +127,9 @@ impl fmt::Display for TypeError {
             Self::CannotInferVIn => f.write_str("cannot infer type of unannotated vin term"),
             Self::HitBoundaryMismatch => {
                 f.write_str("higher inductive path branch does not match endpoint")
+            }
+            Self::IndexedPathCtor => {
+                f.write_str("indexed inductive families cannot have path constructors")
             }
         }
     }
@@ -707,8 +711,29 @@ struct BranchSpec<'a> {
     ctor: u32,
     ctor_decl: &'a CtorDecl,
     param_vals: &'a [Value],
-    motive_cl: &'a Closure,
+    motive_cl: &'a MultiClosure,
     branch: TermId,
+}
+
+pub(crate) fn check_telescope(
+    arena: &TermArena,
+    ctx: &mut Ctx,
+    tele: &[ParamDecl],
+    args: &[TermId],
+    mut env: Vec<Value>,
+) -> Result<Vec<Value>, TypeError> {
+    if args.len() != tele.len() {
+        return Err(TypeError::ArityMismatch {
+            expected: tele.len(),
+            actual: args.len(),
+        });
+    }
+    for (&arg, pdecl) in args.iter().zip(tele) {
+        let expected_ty = eval(arena, &env, pdecl.ty)?;
+        let _ = check(arena, ctx, Multiplicity::Zero, arg, &expected_ty)?;
+        env.push(eval(arena, &ctx.env, arg)?);
+    }
+    Ok(env)
 }
 
 fn check_data_params(
@@ -720,19 +745,7 @@ fn check_data_params(
     let decl = arena
         .get_inductive(id)
         .ok_or(TypeError::InvalidInductiveId(id))?;
-    if params.len() != decl.params.len() {
-        return Err(TypeError::ArityMismatch {
-            expected: decl.params.len(),
-            actual: params.len(),
-        });
-    }
-    let mut param_vals = Vec::with_capacity(params.len());
-    for (&arg, pdecl) in params.iter().zip(&decl.params) {
-        let expected_ty = eval(arena, &param_vals, pdecl.ty)?;
-        let _ = check(arena, ctx, Multiplicity::Zero, arg, &expected_ty)?;
-        param_vals.push(eval(arena, &ctx.env, arg)?);
-    }
-    Ok(param_vals)
+    check_telescope(arena, ctx, &decl.params, params, Vec::new())
 }
 
 fn infer_data(
@@ -740,13 +753,96 @@ fn infer_data(
     ctx: &mut Ctx,
     depth: usize,
     id: InductiveId,
-    params: &[TermId],
+    args: &[TermId],
 ) -> Result<(Value, UsageVec), TypeError> {
     let decl = arena
         .get_inductive(id)
         .ok_or(TypeError::InvalidInductiveId(id))?;
-    let _ = check_data_params(arena, ctx, id, params)?;
+    let (params, indices) = args.split_at(decl.params.len().min(args.len()));
+    let env = check_telescope(arena, ctx, &decl.params, params, Vec::new())?;
+    let _ = check_telescope(arena, ctx, &decl.indices, indices, env)?;
     Ok((Value::Universe(decl.level.clone()), UsageVec::zero(depth)))
+}
+
+fn data_indices(ty: &Value, param_count: usize) -> Vec<Value> {
+    match ty {
+        Value::Data { params, .. } => params
+            .get(param_count..)
+            .map_or_else(Vec::new, <[Value]>::to_vec),
+        _ => Vec::new(),
+    }
+}
+
+fn motive_at(
+    arena: &TermArena,
+    motive: &MultiClosure,
+    indices: &[Value],
+    scrut: Value,
+) -> Result<Value, EvalError> {
+    let mut args = indices.to_vec();
+    args.push(scrut);
+    motive.apply_many(arena, &args)
+}
+
+fn check_data_motive(
+    arena: &TermArena,
+    ctx: &mut Ctx,
+    decl: &InductiveDecl,
+    data: (InductiveId, &[Value]),
+    motive: TermId,
+) -> Result<MultiClosure, TypeError> {
+    let base = ctx.len();
+    let res = push_index_telescope(arena, ctx, decl, data)
+        .and_then(|()| check_is_type(arena, ctx, motive).map(|_| ()));
+    for _ in base..ctx.len() {
+        ctx.pop();
+    }
+    res?;
+    Ok(MultiClosure::new(ctx.env.clone(), motive))
+}
+
+fn push_index_telescope(
+    arena: &TermArena,
+    ctx: &mut Ctx,
+    decl: &InductiveDecl,
+    (id, param_vals): (InductiveId, &[Value]),
+) -> Result<(), TypeError> {
+    let mut args = param_vals.to_vec();
+    for index in &decl.indices {
+        let ty = eval(arena, &args, index.ty)?;
+        args.push(ctx.push(ty));
+    }
+    let _ = ctx.push(Value::Data { id, params: args });
+    Ok(())
+}
+
+fn scrut_indices(
+    arena: &TermArena,
+    depth: u32,
+    id: InductiveId,
+    param_vals: &[Value],
+    scrut_ty: &Value,
+) -> Result<Vec<Value>, TypeError> {
+    let Value::Data {
+        id: found,
+        params: args,
+    } = scrut_ty
+    else {
+        return Err(TypeError::TypeMismatch);
+    };
+    let n = param_vals.len();
+    let (Some(params), Some(indices)) = (args.get(..n), args.get(n..)) else {
+        return Err(TypeError::TypeMismatch);
+    };
+    if *found != id {
+        return Err(TypeError::TypeMismatch);
+    }
+    for (actual, expected) in params.iter().zip(param_vals) {
+        if !conv(arena, depth, actual, expected)? {
+            return Err(TypeError::TypeMismatch);
+        }
+    }
+    Ok(indices.to_vec())
 }
 
 fn infer_ctor(
@@ -787,10 +883,14 @@ fn infer_ctor(
     {
         let _ = check(arena, ctx, Multiplicity::Zero, dim_arg, &Value::Interval)?;
     }
+    let mut data_args = param_vals;
+    for &index in &ctor_decl.indices {
+        data_args.push(eval(arena, &field_env, index)?);
+    }
     Ok((
         Value::Data {
             id: spec.id,
-            params: param_vals,
+            params: data_args,
         },
         total,
     ))
@@ -812,12 +912,9 @@ fn infer_data_elim(
         });
     }
     let param_vals = check_data_params(arena, ctx, spec.id, spec.params)?;
-    let data_ty = Value::Data {
-        id: spec.id,
-        params: param_vals.clone(),
-    };
-    let motive_cl = check_motive(arena, ctx, data_ty.clone(), spec.motive)?;
-    let u_scrut = check(arena, ctx, mode, spec.scrut, &data_ty)?;
+    let motive_cl = check_data_motive(arena, ctx, decl, (spec.id, &param_vals), spec.motive)?;
+    let (scrut_ty, u_scrut) = infer(arena, ctx, mode, spec.scrut)?;
+    let index_vals = scrut_indices(arena, ctx.depth(), spec.id, &param_vals, &scrut_ty)?;
 
     let branch_cls: Vec<MultiClosure> = spec
         .branches
@@ -851,7 +948,7 @@ fn infer_data_elim(
         None => u_scrut,
     };
     let scrut_val = eval(arena, &ctx.env, spec.scrut)?;
-    let res_ty = motive_cl.apply(arena, scrut_val)?;
+    let res_ty = motive_at(arena, &motive_cl, &index_vals, scrut_val)?;
     Ok((res_ty, total))
 }
 
@@ -861,30 +958,42 @@ fn check_data_branch(
     mode: Multiplicity,
     spec: &BranchSpec<'_>,
 ) -> Result<UsageVec, TypeError> {
+    let param_count = spec.param_vals.len();
     let mut field_env = spec.param_vals.to_vec();
     let mut field_vars = Vec::with_capacity(spec.ctor_decl.fields.len());
+    let mut field_tys = Vec::with_capacity(spec.ctor_decl.fields.len());
     for field in &spec.ctor_decl.fields {
         let field_ty = eval(arena, &field_env, field.ty)?;
-        let f_var = ctx.push(field_ty);
+        let f_var = ctx.push(field_ty.clone());
         field_env.push(f_var.clone());
         field_vars.push(f_var);
+        field_tys.push(field_ty);
     }
 
     let rec_count = spec.ctor_decl.recursive_count();
-    for (f_var, field) in field_vars.iter().zip(&spec.ctor_decl.fields) {
+    for ((f_var, f_ty), field) in field_vars
+        .iter()
+        .zip(&field_tys)
+        .zip(&spec.ctor_decl.fields)
+    {
         if field.is_recursive {
-            let ih_ty = spec.motive_cl.apply(arena, f_var.clone())?;
+            let ih_indices = data_indices(f_ty, param_count);
+            let ih_ty = motive_at(arena, spec.motive_cl, &ih_indices, f_var.clone())?;
             let _ = ctx.push(ih_ty);
         }
     }
 
+    let mut ctor_indices = Vec::with_capacity(spec.ctor_decl.indices.len());
+    for &index in &spec.ctor_decl.indices {
+        ctor_indices.push(eval(arena, &field_env, index)?);
+    }
     let ctor_val = Value::Ctor {
         id: spec.id,
         ctor: spec.ctor,
         params: spec.param_vals.to_vec(),
         args: field_vars,
     };
-    let branch_ty = spec.motive_cl.apply(arena, ctor_val)?;
+    let branch_ty = motive_at(arena, spec.motive_cl, &ctor_indices, ctor_val)?;
     let res = check(arena, ctx, mode, spec.branch, &branch_ty);
     for _ in 0..(spec.ctor_decl.fields.len() + rec_count) {
         ctx.pop();
@@ -941,7 +1050,7 @@ fn check_hit_branch(
     let rec_count = spec.ctor_decl.recursive_count();
     for (f_var, field) in field_vars.iter().zip(&spec.ctor_decl.fields) {
         if field.is_recursive {
-            let ih_ty = spec.motive_cl.apply(arena, f_var.clone())?;
+            let ih_ty = motive_at(arena, spec.motive_cl, &[], f_var.clone())?;
             let _ = ctx.push(ih_ty);
         }
     }
@@ -955,7 +1064,7 @@ fn check_hit_branch(
         params: spec.param_vals.to_vec(),
         args: ctor_args,
     };
-    let branch_ty = spec.motive_cl.apply(arena, ctor_val)?;
+    let branch_ty = motive_at(arena, spec.motive_cl, &[], ctor_val)?;
     let res = check(arena, ctx, Multiplicity::Zero, spec.branch, &branch_ty);
     for _ in 0..=(spec.ctor_decl.fields.len() + rec_count) {
         ctx.pop();
@@ -1990,6 +2099,7 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::constant(0),
                 ctors: vec![CtorDecl {
                     fields: vec![FieldDecl {
@@ -1997,6 +2107,7 @@ mod tests {
                         ty: nat,
                         is_recursive: false,
                     }],
+                    indices: Vec::new(),
                     boundary: None,
                 }],
             },
@@ -2012,10 +2123,12 @@ mod tests {
             &mut arena,
             InductiveDecl {
                 params: Vec::new(),
+                indices: Vec::new(),
                 level: Level::constant(0),
                 ctors: vec![
                     CtorDecl {
                         fields: Vec::new(),
+                        indices: Vec::new(),
                         boundary: None,
                     },
                     CtorDecl {
@@ -2024,6 +2137,7 @@ mod tests {
                             ty: self_list,
                             is_recursive: false,
                         }],
+                        indices: Vec::new(),
                         boundary: None,
                     },
                 ],

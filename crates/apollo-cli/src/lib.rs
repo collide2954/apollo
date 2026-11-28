@@ -67,23 +67,37 @@ fn check_path<W: Write, E: Write>(path: &str, out: &mut W, err: &mut E) -> ExitC
     }
 }
 
-fn check_text<W: Write, E: Write>(path: &str, source: &str, out: &mut W, err: &mut E) -> ExitCode {
-    match apollo_elab::check_source(source) {
-        Ok(module) => {
-            let count = module.decls.len();
-            let noun = if count == 1 {
-                "declaration"
-            } else {
-                "declarations"
-            };
-            let _ = writeln!(out, "checked {count} {noun} in {path}");
-            ExitCode::SUCCESS
-        }
-        Err(elab_err) => {
-            let _ = writeln!(err, "{}", elab_err.format_diagnostic(path, source));
-            ExitCode::FAILURE
-        }
+fn checked_module<E: Write>(
+    path: &str,
+    source: &str,
+    err: &mut E,
+) -> Option<apollo_elab::CheckedModule> {
+    let report = apollo_elab::check_source_all(source);
+    let errors = report.errors();
+    if errors.is_empty() {
+        return Some(report.module);
     }
+    for elab_err in &errors {
+        let _ = writeln!(err, "{}", elab_err.format_diagnostic(path, source));
+    }
+    let count = errors.len();
+    let noun = if count == 1 { "error" } else { "errors" };
+    let _ = writeln!(err, "{count} {noun} in {path}");
+    None
+}
+
+fn check_text<W: Write, E: Write>(path: &str, source: &str, out: &mut W, err: &mut E) -> ExitCode {
+    let Some(module) = checked_module(path, source, err) else {
+        return ExitCode::FAILURE;
+    };
+    let count = module.decls.len();
+    let noun = if count == 1 {
+        "declaration"
+    } else {
+        "declarations"
+    };
+    let _ = writeln!(out, "checked {count} {noun} in {path}");
+    ExitCode::SUCCESS
 }
 
 fn build_path<W: Write, E: Write>(
@@ -115,13 +129,8 @@ fn build_path<W: Write, E: Write>(
 }
 
 fn build_text<E: Write>(path: &str, source: &str, err: &mut E) -> Option<String> {
-    let checked = match apollo_elab::check_source(source) {
-        Ok(module) => module,
-        Err(elab_err) => {
-            let _ = writeln!(err, "{}", elab_err.format_diagnostic(path, source));
-            return None;
-        }
-    };
+    let checked = checked_module(path, source, err)?;
+
     match apollo_codegen::emit_module(&checked) {
         Ok(code) => Some(code),
         Err(codegen_err) => {
@@ -218,7 +227,33 @@ mod tests {
         let code3 = check_text("bad.ap", bad, &mut out3, &mut err3);
         assert_eq!(code3, ExitCode::FAILURE);
         assert_eq!(String::from_utf8_lossy(&out3), "");
-        assert!(String::from_utf8_lossy(&err3).contains("bad.ap:1:1: error:"));
+        let err3 = String::from_utf8_lossy(&err3);
+        assert!(
+            err3.starts_with("bad.ap:1:1: error:")
+                && err3.ends_with(
+                    "
+1 error in bad.ap
+"
+                )
+        );
+
+        let mut out4 = Vec::new();
+        let mut err4 = Vec::new();
+        let two = "fn a() -> Nat { x }
+fn b() -> Nat { a }
+fn c() -> Nat { zero }";
+        assert_eq!(
+            check_text("two.ap", two, &mut out4, &mut err4),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&err4),
+            "two.ap:1:17: error: unknown identifier 'x'
+two.ap:2:17: error: depends on failed declaration 'a'
+2 errors in two.ap
+"
+        );
+        assert_eq!(String::from_utf8_lossy(&out4), "");
 
         let mut b_err = Vec::new();
         let built = build_text("one.ap", single, &mut b_err);

@@ -5,6 +5,27 @@ This project uses Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-28
+
+### Added
+
+- Add `?` and `?name` holes, binder spans, and declaration name spans in `apollo-syntax`.
+- Add `check_source_all`, which checks each item and skips the items that use a failed item.
+- Add item facts for name resolution, types, goals, match traces, binder usage, and `auto` proofs in `apollo-elab`.
+- Add `pretty_term`, `pretty_decl_type`, `term_node`, and `elaborate_in` in `apollo-elab`.
+- Add `emit_module_with_map` and `CodegenError::decl` in `apollo-codegen`.
+- Add the `apollo-query` editor interface with incremental sessions, navigation, normalization, a trust report, and type search.
+- Add `docs/tooling.md`.
+
+### Changed
+
+- Show each error and an error count in `apollo check` and `apollo build`.
+- Keep the span of the inner expression of a block, and add the `Block` expression.
+
+### Fixed
+
+- Find data type metadata by inductive identifier in `apollo-elab` and `apollo-codegen`.
+
 ## [0.13.0] - 2026-11-28
 
 ### Added

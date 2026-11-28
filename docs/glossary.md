@@ -38,6 +38,13 @@ Use these exact terms consistently in all documentation files.
 - **Kernel**: The trusted core in `apollo-kernel` that validates all proofs.
 - **Elaborator**: The component in `apollo-elab` that converts surface syntax into core terms.
 - **Query Database**: The incremental computation engine in `apollo-query`.
+- **Session**: A cache in `apollo-query` that checks only the changed items of a file and the items that use them.
+- **Analysis**: The result of one check in `apollo-query`, with diagnostics, goals, types, and links.
+- **Hole**: A `?` or `?name` expression that marks an unfinished part of a declaration.
+- **Goal**: The expected type and the local variables at a hole, an `auto` call, or a match arm.
+- **Check Report**: The result of `check_source_all`, with one item report for each item of a module.
+- **Item Fact**: A record from elaboration, for example a name resolution, a type, a goal, or a binder usage.
+- **Match Trace**: A record of the motive, the reverted locals, and the arm statuses of one `match`.
 - **Workspace**: The Cargo multi-crate project structure for Apollo.
 - **Crate**: A single Rust library or binary package in the workspace.
 - **xtask**: The Rust automation package that runs local quality checks.

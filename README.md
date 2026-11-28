@@ -20,7 +20,7 @@ Apollo supports macOS, Linux, and Windows.
 - `crates/apollo-kernel`: Checks terms, types, multiplicities, and cubical operations.
 - `crates/apollo-syntax`: Lexes and parses source files into syntax trees.
 - `crates/apollo-elab`: Elaborates surface syntax, unifies terms, and runs tactics.
-- `crates/apollo-query`: Manages incremental and parallel compilation queries.
+- `crates/apollo-query`: Gives incremental checks, goals, types, links, and type search to editors.
 - `crates/apollo-auto`: Runs e-graph congruence and linear arithmetic proof automation.
 - `crates/apollo-codegen`: Erases proofs and emits Rust source code.
 - `crates/apollo-lsp`: Serves editor and machine-readable proof interfaces.
@@ -71,6 +71,20 @@ fn head(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -> A {
 
 The `Nil` arm cannot occur, so you can leave it out.
 Refer to `docs/indexed-families.md` for holes, generalization, and extraction.
+
+Write `?` or `?name` to mark an unfinished part of a declaration:
+
+```apollo
+fn double(1 n: Nat) -> Nat {
+    match n {
+        zero => zero,
+        succ(k, ih) => ?step,
+    }
+}
+```
+
+`apollo check` shows each error in a file, and the goal at each hole goes to the editor interface in `apollo-query`.
+Refer to `docs/tooling.md` for goals, item facts, incremental checks, and type search.
 
 ## Documentation
 

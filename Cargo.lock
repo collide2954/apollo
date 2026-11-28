@@ -47,6 +47,12 @@ version = "0.13.0"
 [[package]]
 name = "apollo-query"
 version = "0.13.0"
+dependencies = [
+ "apollo-codegen",
+ "apollo-elab",
+ "apollo-kernel",
+ "apollo-syntax",
+]
 
 [[package]]
 name = "apollo-syntax"

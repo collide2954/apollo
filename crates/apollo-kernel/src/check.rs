@@ -715,6 +715,61 @@ struct BranchSpec<'a> {
     branch: TermId,
 }
 
+pub(crate) fn heads_clash(arena: &TermArena, lhs: &Value, rhs: &Value) -> bool {
+    match (lhs, rhs) {
+        (Value::Zero, Value::Succ(_))
+        | (Value::Succ(_), Value::Zero)
+        | (Value::True, Value::False)
+        | (Value::False, Value::True) => true,
+        (Value::Succ(l), Value::Succ(r)) => heads_clash(arena, l, r),
+        (
+            Value::Ctor {
+                id,
+                ctor: l_ctor,
+                args: l_args,
+                ..
+            },
+            Value::Ctor {
+                id: r_id,
+                ctor: r_ctor,
+                args: r_args,
+                ..
+            },
+        ) if id == r_id => {
+            let point_only = arena
+                .get_inductive(*id)
+                .is_some_and(|d| !d.ctors.iter().any(CtorDecl::is_path));
+            point_only
+                && (l_ctor != r_ctor
+                    || l_args
+                        .iter()
+                        .zip(r_args)
+                        .any(|(l, r)| heads_clash(arena, l, r)))
+        }
+        _ => false,
+    }
+}
+
+fn branch_is_dead(
+    arena: &TermArena,
+    depth: u32,
+    spec: &BranchSpec<'_>,
+    scrut_indices: &[Value],
+) -> Result<bool, EvalError> {
+    let mut env = spec.param_vals.to_vec();
+    env.extend(
+        (depth..)
+            .take(spec.ctor_decl.fields.len())
+            .map(|level| Value::var(DeBruijnLevel(level))),
+    );
+    for (&index, scrut_index) in spec.ctor_decl.indices.iter().zip(scrut_indices) {
+        if heads_clash(arena, &eval(arena, &env, index)?, scrut_index) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn check_telescope(
     arena: &TermArena,
     ctx: &mut Ctx,
@@ -935,6 +990,10 @@ fn infer_data_elim(
         if let Some(boundary) = ctor_decl.boundary {
             check_hit_branch(arena, ctx, &b_spec, boundary, &branch_cls)?;
         } else {
+            if branch_is_dead(arena, ctx.depth(), &b_spec, &index_vals)? {
+                let _ = check_data_branch(arena, ctx, Multiplicity::Zero, &b_spec)?;
+                continue;
+            }
             let u_branch = check_data_branch(arena, ctx, mode, &b_spec)?;
             branch_usage = match branch_usage {
                 None => Some(u_branch),
@@ -1004,6 +1063,7 @@ fn check_data_branch(
     for _ in 0..rec_count {
         ih_usages.push(u_branch.pop_last().unwrap_or(Multiplicity::Zero));
     }
+    let recurses = ih_usages.iter().any(|&used| used != Multiplicity::Zero);
     let mut ih_iter = ih_usages.into_iter();
     for field in spec.ctor_decl.fields.iter().rev() {
         let used_field = u_branch.pop_last().unwrap_or(Multiplicity::Zero);
@@ -1022,7 +1082,7 @@ fn check_data_branch(
         }
     }
 
-    if rec_count > 0 {
+    if recurses {
         Ok(u_branch.scale(Multiplicity::Many))
     } else {
         Ok(u_branch)

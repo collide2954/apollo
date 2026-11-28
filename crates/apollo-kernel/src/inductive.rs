@@ -1404,6 +1404,106 @@ mod tests {
     }
 
     #[test]
+    fn skips_dead_arms_and_scales_only_recursing_arms() {
+        let mut arena = TermArena::new();
+        assert_eq!(define_vec(&mut arena), Ok(InductiveId(0)));
+        let vec_id = InductiveId(0);
+        let nat = arena.nat();
+        let zero = arena.zero();
+        let one = arena.succ(zero);
+        let [v0, v1, v5] = [0, 1, 5].map(|i| arena.var(Index(i)));
+        let usage = |used, expected| Err(TypeError::BinderUsageViolation { used, expected });
+
+        // (1 a: Nat, ω v: Vec(Nat, idx)) -> Nat, eliminating v with the given arms.
+        let check_fixed = |arena: &mut TermArena, idx, nil, cons| {
+            let vec_ty = arena.data(vec_id, vec![nat, idx]);
+            let inner_ty = arena.pi(Multiplicity::Many, vec_ty, nat);
+            let fn_ty = arena.pi(Multiplicity::One, nat, inner_ty);
+            let elim = arena.data_elim(vec_id, vec![nat], nat, vec![nil, cons], v0);
+            let inner = arena.lam(Multiplicity::Many, elim);
+            let func = arena.lam(Multiplicity::One, inner);
+            check_closed(arena, func, fn_ty)
+        };
+        let succ_ih = arena.succ(v0);
+        let a_plus_ih = arena.nat_elim(nat, v5, succ_ih, v0);
+        assert_eq!(check_fixed(&mut arena, one, zero, v5), Ok(()));
+        assert_eq!(check_fixed(&mut arena, zero, v1, zero), Ok(()));
+        assert_eq!(
+            check_fixed(&mut arena, one, zero, a_plus_ih),
+            usage(Multiplicity::Many, Multiplicity::One)
+        );
+
+        // (0 n: Nat, 1 a: Nat, ω v: Vec(Nat, n)) -> Nat has no dead arm.
+        let vec_n = arena.data(vec_id, vec![nat, v1]);
+        let inner_ty = arena.pi(Multiplicity::Many, vec_n, nat);
+        let a_ty = arena.pi(Multiplicity::One, nat, inner_ty);
+        let fn_ty = arena.pi(Multiplicity::Zero, nat, a_ty);
+        for (nil, cons, expected) in [
+            (v1, v5, Ok(())),
+            (zero, v5, usage(Multiplicity::Many, Multiplicity::One)),
+        ] {
+            let elim = arena.data_elim(vec_id, vec![nat], nat, vec![nil, cons], v0);
+            let l3 = arena.lam(Multiplicity::Many, elim);
+            let l2 = arena.lam(Multiplicity::One, l3);
+            let l1 = arena.lam(Multiplicity::Zero, l2);
+            assert_eq!(check_closed(&arena, l1, fn_ty), expected);
+        }
+    }
+
+    #[test]
+    fn detects_constructor_head_clashes_only_for_point_types() {
+        use crate::check::heads_clash;
+        let mut arena = TermArena::new();
+        let opt_id = define_option(&mut arena);
+        let base = arena.ctor(InductiveId(1), 0, Vec::new(), Vec::new());
+        assert_eq!(
+            check_and_define_inductive(&mut arena, circle_decl(base, base)),
+            Ok(InductiveId(1))
+        );
+        let succ = |v: Value| Value::Succ(std::sync::Arc::new(v));
+        let opt = |ctor, args| Value::Ctor {
+            id: opt_id,
+            ctor,
+            params: vec![Value::Nat],
+            args,
+        };
+        let circle = |ctor, args| Value::Ctor {
+            id: InductiveId(1),
+            ctor,
+            params: Vec::new(),
+            args,
+        };
+        let one = succ(Value::Zero);
+        let two = succ(one.clone());
+        let clashing = [
+            (Value::Zero, one.clone()),
+            (one.clone(), Value::Zero),
+            (Value::True, Value::False),
+            (Value::False, Value::True),
+            (one.clone(), two.clone()),
+            (opt(0, Vec::new()), opt(1, vec![Value::Zero])),
+            (opt(1, vec![Value::Zero]), opt(1, vec![one])),
+        ];
+        for (lhs, rhs) in &clashing {
+            assert!(heads_clash(&arena, lhs, rhs), "{lhs:?} vs {rhs:?}");
+        }
+        let compatible = [
+            (two.clone(), two),
+            (Value::True, Value::True),
+            (opt(1, vec![Value::Zero]), opt(1, vec![Value::Zero])),
+            (
+                opt(0, Vec::new()),
+                circle(1, vec![Value::Dim(crate::cubical::Dim::Zero)]),
+            ),
+            (circle(0, Vec::new()), circle(1, vec![Value::dim_var(0)])),
+            (Value::Zero, Value::var(DeBruijnLevel(0))),
+        ];
+        for (lhs, rhs) in &compatible {
+            assert!(!heads_clash(&arena, lhs, rhs), "{lhs:?} vs {rhs:?}");
+        }
+    }
+
+    #[test]
     fn quotes_and_compares_neutral_indexed_eliminators() {
         let mut arena = TermArena::new();
         assert_eq!(define_vec(&mut arena), Ok(InductiveId(0)));

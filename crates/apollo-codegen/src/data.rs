@@ -24,6 +24,10 @@ type LoweredArm = (
 );
 
 impl DeclLowerer<'_> {
+    pub(crate) fn data_meta(&self, id: InductiveId) -> Option<LoweredDataMeta> {
+        self.data_metas.iter().find(|meta| meta.id == id).cloned()
+    }
+
     pub(crate) fn lower_data_defs(
         arena: &mut TermArena,
         data_decls: &[CheckedData],
@@ -112,6 +116,7 @@ fn collect_initial_metas(
             });
         }
         metas.push(LoweredDataMeta {
+            id: data.id,
             rust_name: escape_ident(&data.name),
             kind: data.kind,
             param_keep,
@@ -243,7 +248,7 @@ impl DeclLowerer<'_> {
         id: InductiveId,
         params: &[Value],
     ) -> Result<RustType, CodegenError> {
-        let Some(meta) = self.data_metas.get(id.raw() as usize).cloned() else {
+        let Some(meta) = self.data_meta(id) else {
             return Err(CodegenError::UnsupportedType {
                 decl: self.decl_name.clone(),
             });
@@ -267,7 +272,7 @@ impl DeclLowerer<'_> {
         params: &[TermId],
         args: &[TermId],
     ) -> Result<RustExpr, CodegenError> {
-        let Some(meta) = self.data_metas.get(id.raw() as usize).cloned() else {
+        let Some(meta) = self.data_meta(id) else {
             return Err(CodegenError::InvalidTerm {
                 decl: self.decl_name.clone(),
             });
@@ -388,7 +393,7 @@ impl DeclLowerer<'_> {
             scrut,
             extra,
         } = *elim;
-        let Some(meta) = self.data_metas.get(id.raw() as usize).cloned() else {
+        let Some(meta) = self.data_meta(id) else {
             return Err(CodegenError::InvalidTerm {
                 decl: self.decl_name.clone(),
             });

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
+use std::ops::Range;
 
 use crate::escape::mark_unused;
 
@@ -426,19 +427,30 @@ impl RustFn {
 impl RustModule {
     #[must_use]
     pub fn render(&self) -> String {
+        self.render_with_map().0
+    }
+
+    #[must_use]
+    pub fn render_with_map(&self) -> (String, Vec<Range<usize>>, Vec<Range<usize>>) {
         let mut out = String::from("#![no_std]\n#![forbid(unsafe_code)]\n");
         if self.uses_alloc {
             out.push_str("\nextern crate alloc;\nuse alloc::boxed::Box;\n");
         }
+        let mut data_spans = Vec::with_capacity(self.data_defs.len());
         for data_def in &self.data_defs {
             out.push('\n');
+            let start = out.len();
             data_def.write_to(&mut out);
+            data_spans.push(start..out.len());
         }
+        let mut fn_spans = Vec::with_capacity(self.functions.len());
         for func in &self.functions {
             out.push('\n');
+            let start = out.len();
             func.write_to(&mut out);
+            fn_spans.push(start..out.len());
         }
-        out
+        (out, data_spans, fn_spans)
     }
 }
 

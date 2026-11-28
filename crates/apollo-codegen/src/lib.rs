@@ -4,6 +4,7 @@ pub mod ir;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use apollo_elab::{CheckedDecl, CheckedModule, ElabError, check_source};
@@ -52,6 +53,20 @@ impl fmt::Display for CodegenError {
     }
 }
 
+impl CodegenError {
+    #[must_use]
+    pub fn decl(&self) -> &str {
+        match self {
+            Self::Eval { decl, .. }
+            | Self::Type { decl, .. }
+            | Self::UnreducibleCubical { decl }
+            | Self::UnsupportedType { decl }
+            | Self::UnsupportedExpr { decl }
+            | Self::InvalidTerm { decl } => decl,
+        }
+    }
+}
+
 impl std::error::Error for CodegenError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,29 +98,78 @@ impl fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmittedKind {
+    Data,
+    Function,
+    Erased,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedItem {
+    pub name: String,
+    pub kind: EmittedKind,
+    pub rust: Option<Range<usize>>,
+}
+
 pub fn emit_module(module: &CheckedModule) -> Result<String, CodegenError> {
+    emit_module_with_map(module).map(|(text, _)| text)
+}
+
+pub fn emit_module_with_map(
+    module: &CheckedModule,
+) -> Result<(String, Vec<EmittedItem>), CodegenError> {
     let mut arena = module.arena.clone();
     let (data_defs, data_metas, uses_alloc) =
         DeclLowerer::lower_data_defs(&mut arena, &module.data_decls)?;
     let mut globals = HashMap::new();
     let mut functions = Vec::new();
 
+    let mut decl_slots = Vec::with_capacity(module.decls.len());
+
     for decl in &module.decls {
         if decl.kind == DeclKind::Theorem {
+            decl_slots.push(None);
             continue;
         }
         if let Some((rust_fn, sig)) = lower_decl(&mut arena, &globals, &data_metas, decl)? {
             let _ = globals.insert((decl.ty, decl.body), sig);
+            decl_slots.push(Some(functions.len()));
             functions.push(rust_fn);
+        } else {
+            decl_slots.push(None);
         }
     }
 
-    Ok(RustModule {
+    let (text, data_spans, fn_spans) = RustModule {
         uses_alloc,
         data_defs,
         functions,
     }
-    .render())
+    .render_with_map();
+    let data_items = module
+        .data_decls
+        .iter()
+        .zip(data_spans)
+        .map(|(data, span)| EmittedItem {
+            name: data.name.clone(),
+            kind: EmittedKind::Data,
+            rust: Some(span),
+        });
+    let decl_items = module.decls.iter().zip(decl_slots).map(|(decl, slot)| {
+        let rust = slot.and_then(|idx| fn_spans.get(idx).cloned());
+        EmittedItem {
+            name: decl.name.clone(),
+            kind: if rust.is_some() {
+                EmittedKind::Function
+            } else {
+                EmittedKind::Erased
+            },
+            rust,
+        }
+    });
+    let items = data_items.chain(decl_items).collect();
+    Ok((text, items))
 }
 
 pub fn compile_source(source: &str) -> Result<String, CompileError> {
@@ -124,6 +188,7 @@ pub(crate) struct LoweredCtorMeta {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoweredDataMeta {
+    pub(crate) id: apollo_kernel::InductiveId,
     pub(crate) rust_name: String,
     pub(crate) kind: DataKind,
     pub(crate) param_keep: Vec<bool>,
@@ -1372,6 +1437,114 @@ pub fn r#impl<A>(r#type: A) -> A {
         ] {
             assert_ne!(sample.to_string(), "");
         }
+    }
+
+    #[test]
+    fn names_the_failing_declaration_of_every_error() {
+        let eval = apollo_kernel::EvalError::UnboundIndex {
+            index: apollo_kernel::Index(3),
+            env_len: 0,
+        };
+        let errors = [
+            CodegenError::Eval {
+                decl: "a".to_owned(),
+                err: eval,
+            },
+            CodegenError::Type {
+                decl: "b".to_owned(),
+                err: apollo_kernel::TypeError::ExpectedUniverse,
+            },
+            CodegenError::UnreducibleCubical {
+                decl: "c".to_owned(),
+            },
+            CodegenError::UnsupportedType {
+                decl: "d".to_owned(),
+            },
+            CodegenError::UnsupportedExpr {
+                decl: "e".to_owned(),
+            },
+            CodegenError::InvalidTerm {
+                decl: "f".to_owned(),
+            },
+        ];
+        let names: Vec<&str> = errors.iter().map(CodegenError::decl).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e", "f"]);
+    }
+
+    #[test]
+    fn maps_declarations_to_their_rust_source_ranges() {
+        let src = "
+            enum Color { Red, Blue }
+            struct Pt { 1 x: Nat }
+            fn flip(1 c: Color) -> Color { match c { Color::Red => Color::Blue, Color::Blue => Color::Red } }
+            fn ty_fn() -> Type 0 { Nat }
+            theorem refl(0 n: Nat) -> Path(_ => Nat, n, n) { <i> n }
+            fn get(1 p: Pt) -> Nat { p.x }
+        ";
+        let checked = apollo_elab::check_source(src);
+        assert!(checked.is_ok(), "{:?}", checked.err());
+        let Ok(module) = checked else {
+            return;
+        };
+        let emitted = super::emit_module_with_map(&module);
+        assert!(emitted.is_ok(), "{:?}", emitted.as_ref().err());
+        let Ok((text, items)) = emitted else {
+            return;
+        };
+        assert_eq!(super::emit_module(&module).ok(), Some(text.clone()));
+        let summary: Vec<(String, super::EmittedKind, String)> = items
+            .iter()
+            .map(|item| {
+                let head = item.rust.clone().map_or_else(String::new, |range| {
+                    let slice = &text[range];
+                    assert!(slice.ends_with("}\n"));
+                    slice.lines().next().unwrap_or_default().to_owned()
+                });
+                (item.name.clone(), item.kind, head)
+            })
+            .collect();
+        let rows = [
+            ("Color", super::EmittedKind::Data, "#[derive(Clone)]"),
+            ("Pt", super::EmittedKind::Data, "#[derive(Clone)]"),
+            (
+                "flip",
+                super::EmittedKind::Function,
+                "pub fn flip(c: Color) -> Color {",
+            ),
+            ("ty_fn", super::EmittedKind::Erased, ""),
+            ("refl", super::EmittedKind::Erased, ""),
+            (
+                "get",
+                super::EmittedKind::Function,
+                "pub fn get(p: Pt) -> u128 {",
+            ),
+        ];
+        let expected: Vec<(String, super::EmittedKind, String)> = rows
+            .iter()
+            .map(|(n, k, h)| ((*n).to_owned(), *k, (*h).to_owned()))
+            .collect();
+        assert_eq!(summary, expected);
+        let color = items[0].rust.clone().unwrap_or_default();
+        assert!(text[color].contains("pub enum Color"));
+    }
+
+    #[test]
+    fn finds_data_metadata_by_inductive_id() {
+        let src = "
+            enum A { X }
+            enum B { Y, Z }
+            fn flip(1 b: B) -> B { match b { B::Y => B::Z, B::Z => B::Y } }
+        ";
+        let checked = apollo_elab::check_source(src);
+        let Ok(mut module) = checked else {
+            return;
+        };
+        let _ = module.data_decls.remove(0);
+        let rust = super::emit_module(&module);
+        assert!(rust.is_ok(), "{:?}", rust.err());
+        let text = rust.unwrap_or_default();
+        assert!(!text.contains("pub enum A"));
+        assert!(text.contains("pub enum B") && text.contains("B::Y => B::Z"));
     }
 
     #[test]

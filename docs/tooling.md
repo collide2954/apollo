@@ -70,6 +70,7 @@ Both give an `Analysis` value with these functions:
 | `type_at`, `usage_at`, `match_at` | The type, usage, or match at an offset. |
 | `definition_at`, `references_at` | The binder of a name, or all uses of a name. |
 | `trust` | The counts of checked items, failed items, holes, and `auto` proofs. |
+| `stats` | The check time, the core term size, and the `auto` proofs of each item. |
 | `normalize` | The normal form and the type of an expression in the scope of the file. |
 | `search` | The declarations whose type matches a type query. |
 | `rust` | The extracted Rust and the Rust range of each declaration. |
@@ -85,7 +86,15 @@ Each report also stores the state of each name that the item uses.
 The session uses a cached report only when the text and the state of each name stay the same.
 Thus an edit checks the changed item again, and the items that use it.
 The session moves the spans of a cached report when the item moves in the file.
+A cached item keeps the check time from its last check, and `stats` marks it as reused.
 When the arena grows past its limit, the session starts a new arena and clears the cache.
+
+## Item Statistics
+
+The `core_nodes` count gives the number of distinct core term nodes in the type and the body of an item.
+For a data type, the count uses the parameter types, the index types, the field types, the constructor indices, and the path boundaries.
+A reference to an earlier declaration counts as one node.
+A failed item has zero nodes.
 
 ## Type Search
 

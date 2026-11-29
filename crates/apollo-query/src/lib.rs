@@ -1,5 +1,6 @@
 mod search;
 mod session;
+mod stats;
 
 use apollo_codegen::{CodegenError, EmittedItem, emit_module_with_map};
 use apollo_elab::{
@@ -8,6 +9,8 @@ use apollo_elab::{
 };
 use apollo_kernel::nbe::{eval, quote};
 use apollo_syntax::{Span, parse_expr};
+
+use std::time::Duration;
 
 pub use search::SearchHit;
 pub use session::Session;
@@ -60,6 +63,15 @@ pub struct TrustReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemStats {
+    pub name: String,
+    pub check_time: Duration,
+    pub core_nodes: usize,
+    pub auto_proofs: usize,
+    pub reused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Normalized {
     pub term: String,
     pub ty: String,
@@ -71,8 +83,7 @@ type Rust = Result<(String, Vec<EmittedItem>), CodegenError>;
 pub struct Analysis {
     report: CheckReport,
     rust: Rust,
-    rechecked: usize,
-    reused: usize,
+    times: Vec<(Duration, bool)>,
 }
 
 const fn contains(span: Span, offset: usize) -> bool {
@@ -85,19 +96,16 @@ const fn width(span: Span) -> usize {
 
 #[must_use]
 pub fn analyze(source: &str) -> Analysis {
-    let report = apollo_elab::check_source_all(source);
-    let count = report.items.len();
-    Analysis::new(report, count, 0)
+    Session::new().check(source).clone()
 }
 
 impl Analysis {
-    pub(crate) fn new(report: CheckReport, rechecked: usize, reused: usize) -> Self {
+    pub(crate) fn new(report: CheckReport, times: Vec<(Duration, bool)>) -> Self {
         let rust = emit_module_with_map(&report.module);
         Self {
             report,
             rust,
-            rechecked,
-            reused,
+            times,
         }
     }
 
@@ -112,13 +120,13 @@ impl Analysis {
     }
 
     #[must_use]
-    pub const fn rechecked(&self) -> usize {
-        self.rechecked
+    pub fn rechecked(&self) -> usize {
+        self.times.iter().filter(|(_, reused)| !reused).count()
     }
 
     #[must_use]
-    pub const fn reused(&self) -> usize {
-        self.reused
+    pub fn reused(&self) -> usize {
+        self.times.iter().filter(|(_, reused)| *reused).count()
     }
 
     #[must_use]

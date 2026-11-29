@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use apollo_elab::{CheckReport, Checker, ItemReport};
 use apollo_kernel::TermArena;
@@ -11,7 +12,7 @@ const ENTRIES_PER_ITEM: usize = 4;
 
 #[derive(Debug)]
 pub struct Session {
-    cache: HashMap<String, Vec<ItemReport>>,
+    cache: HashMap<String, Vec<(ItemReport, Duration)>>,
     analysis: Option<Analysis>,
     limit: usize,
 }
@@ -73,36 +74,37 @@ impl Session {
         let arena = self.take_arena();
         let mut checker = Checker::with_arena(arena);
         checker.set_recording(true);
-        let (report, rechecked, reused) = match parse_module(source) {
+        let (report, times) = match parse_module(source) {
             Ok(module) => {
                 let mut items = Vec::with_capacity(module.items.len());
-                let mut rechecked = 0;
-                let mut reused = 0;
+                let mut times = Vec::with_capacity(module.items.len());
                 for item in &module.items {
                     let span = item_span(item);
                     let text = &source[span.start..span.end];
                     let hit = self.cache.get(text).and_then(|entries| {
-                        entries.iter().find(|entry| {
+                        entries.iter().find(|(entry, _)| {
                             entry
                                 .deps
                                 .iter()
                                 .all(|(name, state)| checker.dep_state(name) == *state)
                         })
                     });
-                    if let Some(entry) = hit {
+                    if let Some((entry, time)) = hit {
                         let report = entry.shifted(offset(entry.span.start, span.start));
                         checker.restore(&report);
                         items.push(report);
-                        reused += 1;
+                        times.push((*time, true));
                     } else {
+                        let start = Instant::now();
                         let report = checker.check_item(item);
+                        let time = start.elapsed();
                         let entries = self.cache.entry(text.to_owned()).or_default();
-                        entries.push(report.clone());
+                        entries.push((report.clone(), time));
                         if entries.len() > ENTRIES_PER_ITEM {
                             let _ = entries.remove(0);
                         }
                         items.push(report);
-                        rechecked += 1;
+                        times.push((time, false));
                     }
                 }
                 let report = CheckReport {
@@ -110,7 +112,7 @@ impl Session {
                     items,
                     parse_error: None,
                 };
-                (report, rechecked, reused)
+                (report, times)
             }
             Err(err) => {
                 let report = CheckReport {
@@ -118,10 +120,9 @@ impl Session {
                     items: Vec::new(),
                     parse_error: Some(err),
                 };
-                (report, 0, 0)
+                (report, Vec::new())
             }
         };
-        self.analysis
-            .insert(Analysis::new(report, rechecked, reused))
+        self.analysis.insert(Analysis::new(report, times))
     }
 }

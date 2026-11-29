@@ -5,6 +5,10 @@ This project uses Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Add `Analysis::stats` with the check time, the core term size, and the `auto` proof count of each item in `apollo-query`.
+
 ## [0.14.0] - 2026-11-28
 
 ### Added

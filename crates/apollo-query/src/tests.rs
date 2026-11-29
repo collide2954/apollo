@@ -449,3 +449,44 @@ fn prefers_the_innermost_goal_at_an_offset() {
     let arm = analysis.goal_at(at(src, "succ(?)"));
     assert!(matches!(arm.map(|g| &g.origin), Some(GoalOrigin::Arm(n)) if n == "zero"));
 }
+
+#[test]
+fn reports_item_stats_with_times_sizes_and_reuse() {
+    let src = "fn id(1 n: Nat) -> Nat { n }
+fn uses() -> Nat { id(zero) }
+enum C { A, B(1 n: Nat) }
+enum S { Base, Loop(<i>) = S::Base .. S::Base }
+enum Ix : (0 n: Nat) { Z : Ix(zero) }
+theorem two(0 a: Nat) -> Path(_ => Nat, a + succ(zero), succ(a)) { auto }
+fn broken() -> Nat { nope }";
+    let rows = |a: &crate::Analysis| -> Vec<(String, usize, usize, bool)> {
+        a.stats()
+            .into_iter()
+            .map(|s| (s.name, s.core_nodes, s.auto_proofs, s.reused))
+            .collect()
+    };
+    let fresh = analyze(src);
+    let first = rows(&fresh);
+    let names: Vec<&str> = first.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(names, ["id", "uses", "C", "S", "Ix", "two", "broken"]);
+    let sizes: Vec<usize> = first.iter().map(|r| r.1).collect();
+    assert_eq!(&sizes[..5], [4, 4, 1, 1, 2]);
+    assert!(sizes[5] > 0);
+    assert_eq!(sizes[6], 0);
+    let autos: Vec<usize> = first.iter().map(|r| r.2).collect();
+    assert_eq!(autos, [0, 0, 0, 0, 0, 1, 0]);
+    assert!(first.iter().all(|r| !r.3));
+
+    let mut session = Session::new();
+    let times: Vec<_> = session
+        .check(src)
+        .stats()
+        .into_iter()
+        .map(|s| s.check_time)
+        .collect();
+    let again = session.check(src).stats();
+    assert!(again.iter().all(|s| s.reused));
+    let kept: Vec<_> = again.iter().map(|s| s.check_time).collect();
+    assert_eq!(kept, times);
+    assert_eq!(session.check("fn (").stats(), Vec::new());
+}

@@ -827,11 +827,17 @@ impl Elaborator {
                     branch_ids.push(body);
                     continue;
                 }
+                let ctor = &info.ctors[c_idx].name;
+                let message = spec
+                    .missing
+                    .iter()
+                    .find(|(name, _)| name == ctor)
+                    .map_or_else(
+                        || format!("non-exhaustive match on '{}': missing '{ctor}'", info.name),
+                        |(_, witness)| format!("non-exhaustive match: missing pattern '{witness}'"),
+                    );
                 return Err(ElabError::InvalidMatch {
-                    message: format!(
-                        "non-exhaustive match on '{}': missing '{}'",
-                        info.name, info.ctors[c_idx].name
-                    ),
+                    message,
                     span: spec.span,
                 });
             };
@@ -1207,7 +1213,7 @@ fn map_arms<'a>(info: &CheckedData, arms: &'a [MatchArm]) -> Result<Vec<MappedAr
                 Pattern::Ctor {
                     type_name,
                     ctor_name,
-                    binders,
+                    args,
                     ..
                 },
                 DataKind::Enum,
@@ -1218,7 +1224,7 @@ fn map_arms<'a>(info: &CheckedData, arms: &'a [MatchArm]) -> Result<Vec<MappedAr
                         span: arm.span,
                     });
                 };
-                (idx, binders.clone())
+                (idx, args.iter().map(Elaborator::pattern_binder).collect())
             }
             (
                 Pattern::Struct {
@@ -1251,7 +1257,7 @@ fn map_arms<'a>(info: &CheckedData, arms: &'a [MatchArm]) -> Result<Vec<MappedAr
 
 fn reorder_struct_pat_binders(
     info: &CheckedData,
-    fields: &[(String, Ident)],
+    fields: &[(String, Pattern)],
     span: Span,
 ) -> Result<Vec<Ident>, ElabError> {
     let Some(ctor) = info.ctors.first() else {
@@ -1291,7 +1297,7 @@ fn reorder_struct_pat_binders(
                 span,
             });
         };
-        ordered.push(binder.clone());
+        ordered.push(Elaborator::pattern_binder(binder));
     }
     Ok(ordered)
 }

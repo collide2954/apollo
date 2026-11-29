@@ -27,7 +27,7 @@ impl Elaborator {
     fn goal_locals(&mut self) -> Vec<GoalLocal> {
         let mut out = Vec::with_capacity(self.locals.len());
         for idx in 0..self.locals.len() {
-            if self.locals[idx] == "_" {
+            if self.locals[idx] == "_" || Self::hidden_name(&self.locals[idx]) {
                 continue;
             }
             let ty = self.ctx.types()[idx].clone();
@@ -123,7 +123,10 @@ impl Elaborator {
             let Some(binder_span) = self.local_spans[idx] else {
                 continue;
             };
-            if self.locals[idx] == "_" || matches!(self.ctx.types()[idx], Value::Interval) {
+            if self.locals[idx] == "_"
+                || Self::hidden_name(&self.locals[idx])
+                || matches!(self.ctx.types()[idx], Value::Interval)
+            {
                 continue;
             }
             self.facts.usages.push(BinderUsage {

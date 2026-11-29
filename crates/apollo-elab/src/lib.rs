@@ -3,6 +3,9 @@ mod facts;
 #[cfg(test)]
 mod indexed_tests;
 mod motive;
+mod patterns;
+#[cfg(test)]
+mod patterns_tests;
 mod pretty;
 mod record;
 mod report;
@@ -247,6 +250,9 @@ fn pattern_label(pat: &Pattern) -> String {
         Pattern::Succ { .. } => "succ".to_owned(),
         Pattern::Ctor { ctor_name, .. } => ctor_name.clone(),
         Pattern::Struct { type_name, .. } => type_name.clone(),
+        Pattern::Wild(_) | Pattern::Var(_) | Pattern::Pair { .. } | Pattern::Or { .. } => {
+            "_".to_owned()
+        }
     }
 }
 
@@ -284,6 +290,15 @@ struct Reverted {
     ty: TermId,
 }
 
+#[derive(Clone, Copy)]
+struct MatchParts<'a> {
+    scrut: &'a Expr,
+    motive: Option<&'a (Vec<Ident>, Box<Expr>)>,
+    arms: &'a [MatchArm],
+    missing: &'a [(String, String)],
+    span: Span,
+}
+
 struct DataMatchSpec<'a> {
     id: InductiveId,
     args: &'a [Value],
@@ -291,6 +306,7 @@ struct DataMatchSpec<'a> {
     expected: Option<&'a Value>,
     scrut_id: TermId,
     arms: &'a [MatchArm],
+    missing: &'a [(String, String)],
     span: Span,
 }
 
@@ -312,6 +328,8 @@ pub(crate) struct Elaborator {
     pub(crate) holes: Vec<Span>,
     pub(crate) deps: Vec<String>,
     pub(crate) global_terms: HashMap<(TermId, TermId), String>,
+    pub(crate) next_fresh: u32,
+    pub(crate) aliases: Vec<(String, Expr, usize, Span)>,
 }
 
 impl Elaborator {
@@ -334,6 +352,8 @@ impl Elaborator {
             holes: Vec::new(),
             deps: Vec::new(),
             global_terms: HashMap::new(),
+            next_fresh: 0,
+            aliases: Vec::new(),
         }
     }
 
@@ -560,7 +580,17 @@ impl Elaborator {
                 scrut,
                 motive,
                 arms,
-            } => self.elab_match(scrut, motive.as_ref(), arms, expected, expr.span),
+                missing,
+            } => self.elab_match(
+                MatchParts {
+                    scrut,
+                    motive: motive.as_ref(),
+                    arms,
+                    missing,
+                    span: expr.span,
+                },
+                expected,
+            ),
             _ => self.elab_ext_expr(expr, expected),
         }
     }
@@ -592,6 +622,17 @@ impl Elaborator {
             ExprKind::Field { target, name } => self.elab_field(target, name, expr.span),
             ExprKind::Auto => self.elab_auto(expected, expr.span),
             ExprKind::Block(inner) => self.elab_expr(inner, expected),
+            ExprKind::Alias { name, value, body } => {
+                self.aliases.push((
+                    name.name.clone(),
+                    (**value).clone(),
+                    self.locals.len(),
+                    name.span,
+                ));
+                let res = self.elab_expr(body, expected);
+                let _ = self.aliases.pop();
+                res
+            }
             ExprKind::Hole(name) => {
                 self.holes.push(expr.span);
                 self.record_goal(expr.span, GoalOrigin::Hole(name.clone()), expected, None);
@@ -758,8 +799,24 @@ impl Elaborator {
     }
 
     fn resolve_var(&mut self, name: &str, span: Span) -> Result<TermId, ElabError> {
-        if let Some(pos) = self.locals.iter().rposition(|local| local == name) {
-            if let Some(binder_span) = self.local_spans[pos] {
+        let local = self.locals.iter().rposition(|local| local == name);
+        if let Some(alias) = self.aliases.iter().rposition(|a| a.0 == name)
+            && local.is_none_or(|pos| self.aliases[alias].2 > pos)
+        {
+            let (_, value, _, binder_span) = self.aliases[alias].clone();
+            self.record_resolution(
+                span,
+                Target::Local {
+                    name: name.to_owned(),
+                    binder_span,
+                },
+            );
+            return self.elab_expr(&value, None);
+        }
+        if let Some(pos) = local {
+            if let Some(binder_span) = self.local_spans[pos]
+                && !Self::hidden_name(name)
+            {
                 self.record_resolution(
                     span,
                     Target::Local {
@@ -1037,12 +1094,20 @@ impl Elaborator {
 
     fn elab_match(
         &mut self,
-        scrut: &Expr,
-        motive: Option<&(Vec<Ident>, Box<Expr>)>,
-        arms: &[MatchArm],
+        parts: MatchParts<'_>,
         expected: Option<&Value>,
-        span: Span,
     ) -> Result<TermId, ElabError> {
+        let MatchParts {
+            scrut,
+            motive,
+            arms,
+            missing,
+            span,
+        } = parts;
+        if !Self::arms_are_flat(arms) {
+            let compiled = self.compile_match(scrut, motive, arms, span)?;
+            return self.elab_expr(&compiled, expected);
+        }
         let scrut_id = self.elab_expr(scrut, None)?;
         let (scrut_ty, _) = infer(&self.arena, &mut self.ctx, Multiplicity::Zero, scrut_id)
             .map_err(|err| ElabError::Type {
@@ -1058,6 +1123,7 @@ impl Elaborator {
                 expected,
                 scrut_id,
                 arms,
+                missing,
                 span,
             });
         }
@@ -1298,7 +1364,11 @@ impl Elaborator {
         let base_id = self.elab_expr(zero_expr, Some(&base_ty))?;
 
         let first = self.ctx.depth();
-        let pred_var = self.push_binder(pred_name, Value::Nat, Multiplicity::Many);
+        let pred_var = self.push_binder(
+            &Self::pattern_binder(pred_name),
+            Value::Nat,
+            Multiplicity::Many,
+        );
         let ih_ty = motive_cl
             .apply(&self.arena, pred_var.clone())
             .map_err(|err| ElabError::Type {

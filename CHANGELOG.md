@@ -5,6 +5,8 @@ This project uses Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-11-29
+
 ### Added
 
 - Add nested constructor patterns, wildcard and variable arms, pair patterns, and or-patterns in `apollo-syntax` and `apollo-elab`.

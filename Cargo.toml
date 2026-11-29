@@ -58,4 +58,5 @@ apollo-auto = { version = "0.14.0", path = "crates/apollo-auto" }
 apollo-codegen = { version = "0.14.0", path = "crates/apollo-codegen" }
 apollo-elab = { version = "0.14.0", path = "crates/apollo-elab" }
 apollo-kernel = { version = "0.14.0", path = "crates/apollo-kernel" }
+apollo-query = { version = "0.14.0", path = "crates/apollo-query" }
 apollo-syntax = { version = "0.14.0", path = "crates/apollo-syntax" }

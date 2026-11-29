@@ -65,6 +65,7 @@ dependencies = [
  "apollo-codegen",
  "apollo-elab",
  "apollo-kernel",
+ "apollo-query",
  "apollo-syntax",
 ]
 

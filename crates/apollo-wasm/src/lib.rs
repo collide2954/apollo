@@ -1,3 +1,5 @@
+mod analyze;
+
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -5,12 +7,14 @@ use std::process::ExitCode;
 use apollo_elab::{CheckedModule, ElabError, check_source};
 use apollo_syntax::{DeclKind, line_col};
 
+pub use analyze::analyze_source_json;
+
 #[must_use]
 pub const fn version() -> &'static str {
     apollo_kernel::version()
 }
 
-fn json_escape(input: &str) -> String {
+pub(crate) fn json_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -108,6 +112,7 @@ pub fn run_command(cmd: &str, source: &str) -> String {
     match cmd {
         "check" => check_source_json(source),
         "build" => build_source_json(source),
+        "analyze" => analyze_source_json(source),
         "version" => format!("{{\"ok\":true,\"version\":\"{}\"}}", json_escape(version())),
         other => format_error_json("cli", 1, 1, &format!("unknown command: {other}")),
     }

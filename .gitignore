@@ -2,6 +2,8 @@
 /mutants.out/
 /mutants.out.old/
 /website/apollo-wasm.wasm
+/website/docs/
+/website/changelog.html
 *.profraw
 *.profdata
 .DS_Store

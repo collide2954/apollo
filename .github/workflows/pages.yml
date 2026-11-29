@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - "website/**"
+      - "docs/**"
+      - "CHANGELOG.md"
+      - "xtask/**"
+      - "crates/apollo-query/**"
       - "crates/apollo-wasm/**"
       - "crates/apollo-kernel/**"
       - "crates/apollo-syntax/**"
@@ -35,6 +39,8 @@ jobs:
         run: |
           cargo build --release --target wasm32-wasip1 -p apollo-wasm
           cp target/wasm32-wasip1/release/apollo-wasm.wasm website/apollo-wasm.wasm
+      - name: Build documentation pages
+        run: cargo run -p xtask -- site
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

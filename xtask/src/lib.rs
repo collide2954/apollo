@@ -1,3 +1,4 @@
+pub mod site;
 pub mod ste100;
 
 use std::io::Write;
@@ -15,6 +16,7 @@ pub enum Task {
     Deny,
     Machete,
     Ste100,
+    Site,
     InstallHooks,
     Help,
 }
@@ -39,6 +41,7 @@ impl CommandSpec {
 pub enum Step {
     Command(CommandSpec),
     Ste100,
+    Site,
 }
 
 pub fn parse_task(arg: Option<&str>) -> Result<Task, String> {
@@ -53,6 +56,7 @@ pub fn parse_task(arg: Option<&str>) -> Result<Task, String> {
         Some("deny") => Ok(Task::Deny),
         Some("machete") => Ok(Task::Machete),
         Some("ste100") => Ok(Task::Ste100),
+        Some("site") => Ok(Task::Site),
         Some("install-hooks") => Ok(Task::InstallHooks),
         Some(other) => Err(format!("unknown xtask command: {other}")),
     }
@@ -97,6 +101,7 @@ pub fn plan(task: Task) -> Vec<Step> {
         ))],
         Task::Machete => vec![Step::Command(CommandSpec::new("cargo-machete", &[]))],
         Task::Ste100 => vec![Step::Ste100],
+        Task::Site => vec![Step::Site],
         Task::InstallHooks => vec![Step::Command(CommandSpec::new(
             "git",
             &["config", "core.hooksPath", ".githooks"],
@@ -147,7 +152,7 @@ where
     if task == Task::Help {
         let _ = writeln!(
             out,
-            "tasks: check, pre-commit, fmt, clippy, test, cov, deny, machete, ste100, install-hooks"
+            "tasks: check, pre-commit, fmt, clippy, test, cov, deny, machete, ste100, site, install-hooks"
         );
         return ExitCode::SUCCESS;
     }
@@ -172,6 +177,15 @@ where
                 }
                 Err(io_err) => {
                     let _ = writeln!(err, "ste100 io error: {io_err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Step::Site => match site::build_site(root) {
+                Ok(pages) => {
+                    let _ = writeln!(out, "site wrote {} pages", pages.len());
+                }
+                Err(io_err) => {
+                    let _ = writeln!(err, "site io error: {io_err}");
                     return ExitCode::FAILURE;
                 }
             },
@@ -217,6 +231,7 @@ mod tests {
         assert_eq!(parse_task(Some("deny")), Ok(Task::Deny));
         assert_eq!(parse_task(Some("machete")), Ok(Task::Machete));
         assert_eq!(parse_task(Some("ste100")), Ok(Task::Ste100));
+        assert_eq!(parse_task(Some("site")), Ok(Task::Site));
         assert_eq!(parse_task(Some("install-hooks")), Ok(Task::InstallHooks));
         assert!(parse_task(Some("bogus")).is_err());
     }
@@ -229,6 +244,7 @@ mod tests {
         assert_eq!(plan(Task::Help), Vec::new());
         assert_eq!(plan(Task::PreCommit).len(), 3);
         assert_eq!(plan(Task::InstallHooks).len(), 1);
+        assert_eq!(plan(Task::Site), vec![Step::Site]);
     }
 
     #[test]

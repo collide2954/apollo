@@ -27,9 +27,11 @@
         <a class="mobile-cta" href="#playground">Try Live</a>
       </div>
       <nav class="nav" aria-label="Primary">
-        <a href="#pillars">Architecture</a>
-        <a href="#crates">Workspace</a>
+        <a href="#tour">Tour</a>
         <a href="#playground">Playground</a>
+        <a href="#studio">Studio</a>
+        <a href="docs/index.html">Docs</a>
+        <a href="changelog.html">Changelog</a>
         <a href="https://collide2954.github.io/type-theory-is-easy/">Book</a>
         <a href="https://github.com/collide2954/apollo">GitHub</a>
       </nav>
@@ -49,9 +51,11 @@
           </p>
           <div class="actions">
             <a class="button primary" href="#playground">Try Playground</a>
+            <a class="button secondary" href="#tour">Take the Tour</a>
             <a class="button secondary" href="https://collide2954.github.io/type-theory-is-easy/">Read Book</a>
             <a class="button secondary" href="https://github.com/collide2954/apollo">GitHub</a>
           </div>
+          <p class="news"><span class="news-tag">NEW IN 0.14</span> Holes, goals, every error at one time, and an editor interface. <a href="changelog.html">Read the changelog</a></p>
         </div>
 
         <div class="code-stack" aria-label="Apollo and Rust code comparison">
@@ -77,7 +81,267 @@
       </div>
     </section>
 
-    <section id="pillars" class="section">
+    <section id="tour" class="section">
+      <div class="container">
+        <p class="eyebrow">FEATURE TOUR</p>
+        <h2>One language, from proof to Rust</h2>
+        <div class="tour">
+          <div class="tour-tabs" role="tablist" aria-label="Apollo features">
+            <button class="tour-tab active" type="button" role="tab" id="tour-tab-vectors" aria-controls="tour-panel-vectors" aria-selected="true">Indexed Vectors</button>
+            <button class="tour-tab" type="button" role="tab" id="tour-tab-holes" aria-controls="tour-panel-holes" aria-selected="false">Holes and Goals</button>
+            <button class="tour-tab" type="button" role="tab" id="tour-tab-identity" aria-controls="tour-panel-identity" aria-selected="false">Linear Ownership</button>
+            <button class="tour-tab" type="button" role="tab" id="tour-tab-auto" aria-controls="tour-panel-auto" aria-selected="false">Proof Automation</button>
+            <button class="tour-tab" type="button" role="tab" id="tour-tab-univalence" aria-controls="tour-panel-univalence" aria-selected="false">Univalence</button>
+            <button class="tour-tab" type="button" role="tab" id="tour-tab-hits" aria-controls="tour-panel-hits" aria-selected="false">Higher Inductive Types</button>
+          </div>
+          <div class="tour-panel" id="tour-panel-vectors" role="tabpanel" aria-labelledby="tour-tab-vectors">
+            <div class="tour-copy">
+              <p>The length lives in the type. <code>head</code> needs no <code>Nil</code> arm, and the extracted Rust marks it <code>unreachable!()</code>.</p>
+              <a class="button secondary" href="?example=vectors#playground" data-example="vectors">Open in Playground</a>
+            </div>
+            <div class="tour-code">
+              <div class="code-card">
+                <div class="code-head"><span>vectors.ap</span><span>APOLLO SOURCE</span></div>
+                <pre><code>enum Vec(0 A: Type 0) : (0 n: Nat) {
+    Nil : Vec(A, zero),
+    Cons(0 m: Nat, ω head: A, ω tail: Vec(A, m)) : Vec(A, succ(m)),
+}
+
+fn head(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -&gt; A {
+    match v {
+        Vec::Cons(_, h, _) =&gt; h,
+    }
+}
+
+fn append(0 A: Type 0, 0 n: Nat, 0 m: Nat,
+          1 xs: Vec(A, n), ω ys: Vec(A, m)) -&gt; Vec(A, n + m) {
+    match xs {
+        Vec::Nil =&gt; ys,
+        Vec::Cons(_, h, _, ih) =&gt; Vec::Cons(_, h, ih),
+    }
+}</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>vectors.rs</span><span>EXTRACTED RUST</span></div>
+                <pre><code>#[derive(Clone)]
+pub enum Vec&lt;A&gt; {
+    Nil,
+    Cons(A, Box&lt;Vec&lt;A&gt;&gt;),
+}
+
+pub fn head&lt;A&gt;(v: Vec&lt;A&gt;) -&gt; A {
+    match v {
+        Vec::Nil =&gt; unreachable!(),
+        Vec::Cons(v1, _v2) =&gt; v1,
+    }
+}
+
+pub fn append&lt;A&gt;(xs: Vec&lt;A&gt;, ys: Vec&lt;A&gt;) -&gt; Vec&lt;A&gt; {
+    fn __apollo_rec_0&lt;A&gt;(scrut: Vec&lt;A&gt;, ys: Vec&lt;A&gt;) -&gt; Vec&lt;A&gt; {
+        match scrut {
+            Vec::Nil =&gt; ys,
+            Vec::Cons(v2, v3) =&gt; {
+                let v4: Vec&lt;A&gt; = __apollo_rec_0(*v3, ys);
+                Vec::Cons(v2, Box::new(v4))
+            },
+        }
+    }
+    __apollo_rec_0(xs, ys)
+}</code></pre>
+              </div>
+            </div>
+          </div>
+          <div class="tour-panel" id="tour-panel-holes" role="tabpanel" aria-labelledby="tour-tab-holes" hidden>
+            <div class="tour-copy">
+              <p>Write <code>?</code> or <code>?name</code> for an unfinished part. Apollo shows the expected type and every local variable with its multiplicity.</p>
+              <a class="button secondary" href="?example=holes#playground" data-example="holes">Open in Playground</a>
+            </div>
+            <div class="tour-code">
+              <div class="code-card">
+                <div class="code-head"><span>double.ap</span><span>APOLLO SOURCE</span></div>
+                <pre><code>fn double(1 n: Nat) -&gt; Nat {
+    match n {
+        zero =&gt; zero,
+        succ(k, ih) =&gt; ?step,
+    }
+}</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>goals</span><span>GOAL PANEL</span></div>
+                <pre><code>?step : Nat
+
+  1 n  : Nat
+  ω k  : Nat
+  ω ih : Nat
+
+error: 'double' has 1 unfilled hole</code></pre>
+              </div>
+            </div>
+          </div>
+          <div class="tour-panel" id="tour-panel-identity" role="tabpanel" aria-labelledby="tour-tab-identity" hidden>
+            <div class="tour-copy">
+              <p>Multiplicities decide what Rust sees: <code>0</code> disappears, <code>1</code> moves, and <code>ω</code> clones only where a value is used twice.</p>
+              <a class="button secondary" href="?example=identity#playground" data-example="identity">Open in Playground</a>
+            </div>
+            <div class="tour-code">
+              <div class="code-card">
+                <div class="code-head"><span>identity.ap</span><span>APOLLO SOURCE</span></div>
+                <pre><code>fn id(0 A: Type 0, 1 x: A) -&gt; A {
+    x
+}
+
+fn const_fn(0 A: Type 0, 0 B: Type 0, 1 x: A, ω y: B) -&gt; A {
+    x
+}
+
+fn dup(0 A: Type 0, ω x: A) -&gt; Sigma(1 _: A, A) {
+    (x, x)
+}</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>identity.rs</span><span>EXTRACTED RUST</span></div>
+                <pre><code>pub fn id&lt;A&gt;(x: A) -&gt; A {
+    x
+}
+
+pub fn const_fn&lt;A, B&gt;(x: A, _y: B) -&gt; A {
+    x
+}
+
+pub fn dup&lt;A: Clone&gt;(x: A) -&gt; (A, A) {
+    (x.clone(), x)
+}</code></pre>
+              </div>
+            </div>
+          </div>
+          <div class="tour-panel" id="tour-panel-auto" role="tabpanel" aria-labelledby="tour-tab-auto" hidden>
+            <div class="tour-copy">
+              <p><code>auto</code> builds the proof with congruence closure and linear arithmetic. The kernel checks it again, and the quotient extracts to plain addition.</p>
+              <a class="button secondary" href="?example=auto#playground" data-example="auto">Open in Playground</a>
+            </div>
+            <div class="tour-code">
+              <div class="code-card">
+                <div class="code-head"><span>auto.ap</span><span>APOLLO SOURCE</span></div>
+                <pre><code>theorem add_comm(0 a: Nat, 0 b: Nat) -&gt; Path(_ =&gt; Nat, a + b, b + a) {
+    auto
+}
+
+enum UPair(0 A: Type 0) {
+    Pair(1 a: A, 1 b: A),
+    Swap(1 a: A, 1 b: A, &lt;i&gt;) = UPair::Pair(a, b) .. UPair::Pair(b, a),
+}
+
+fn sum_upair(1 p: UPair(Nat)) -&gt; Nat {
+    match p {
+        UPair::Pair(a, b) =&gt; a + b,
+        UPair::Swap(a, b, i) =&gt; add_comm(a, b) @ i,
+    }
+}</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>auto.rs</span><span>EXTRACTED RUST</span></div>
+                <pre><code>#[derive(Clone)]
+pub enum UPair&lt;A&gt; {
+    Pair(A, A),
+}
+
+pub fn sum_upair(p: UPair&lt;u128&gt;) -&gt; u128 {
+    match p {
+        UPair::Pair(v1, v2) =&gt; {
+            let mut v4: u128 = v2;
+            for _v3 in 0..v1 {
+                v4 = v4 + 1;
+            }
+            v4
+        },
+    }
+}</code></pre>
+              </div>
+            </div>
+          </div>
+          <div class="tour-panel" id="tour-panel-univalence" role="tabpanel" aria-labelledby="tour-tab-univalence" hidden>
+            <div class="tour-copy">
+              <p>A V-type turns the equivalence <code>not</code> into a path between types. Transport along that path computes, so the Rust is a plain <code>if</code>.</p>
+              <a class="button secondary" href="?example=univalence#playground" data-example="univalence">Open in Playground</a>
+            </div>
+            <div class="tour-code">
+              <div class="code-card">
+                <div class="code-head"><span>univalence.ap</span><span>APOLLO SOURCE (EXCERPT)</span></div>
+                <pre><code>theorem ua(0 A: Type 0, 0 B: Type 0, 0 e: Equiv(A, B))
+    -&gt; Path(_ =&gt; Type 0, A, B) {
+    &lt;i&gt; V(i, A, B, e)
+}
+
+theorem bool_flip() -&gt; Path(_ =&gt; Type 0, Bool, Bool) {
+    ua(Bool, Bool, not_equiv)
+}
+
+fn flip_via_univalence(1 b: Bool) -&gt; Bool {
+    coe(i =&gt; bool_flip @ i, 0, 1, b)
+}</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>univalence.rs</span><span>EXTRACTED RUST</span></div>
+                <pre><code>pub fn not(b: bool) -&gt; bool {
+    if b { false } else { true }
+}
+
+pub fn flip_via_univalence(b: bool) -&gt; bool {
+    if b { false } else { true }
+}</code></pre>
+              </div>
+            </div>
+          </div>
+          <div class="tour-panel" id="tour-panel-hits" role="tabpanel" aria-labelledby="tour-tab-hits" hidden>
+            <div class="tour-copy">
+              <p>Path constructors make quotients. Every match must respect the path, so <code>sum_upair</code> proves symmetry, and the proof erases.</p>
+              <a class="button secondary" href="?example=hits#playground" data-example="hits">Open in Playground</a>
+            </div>
+            <div class="tour-code">
+              <div class="code-card">
+                <div class="code-head"><span>hits.ap</span><span>APOLLO SOURCE (EXCERPT)</span></div>
+                <pre><code>enum S1 {
+    Base,
+    Loop(&lt;i&gt;) = S1::Base .. S1::Base,
+}
+
+enum UPair(0 A: Type 0) {
+    Pair(1 a: A, 1 b: A),
+    Swap(1 a: A, 1 b: A, &lt;i&gt;) = UPair::Pair(a, b) .. UPair::Pair(b, a),
+}
+
+fn sum_upair(1 p: UPair(Nat)) -&gt; Nat {
+    match p {
+        UPair::Pair(a, b) =&gt; add(a, b),
+        UPair::Swap(a, b, i) =&gt; add_comm(a, b) @ i,
+    }
+}</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>hits.rs</span><span>EXTRACTED RUST</span></div>
+                <pre><code>#[derive(Clone)]
+pub enum S1 {
+    Base,
+}
+
+#[derive(Clone)]
+pub enum UPair&lt;A&gt; {
+    Pair(A, A),
+}
+
+pub fn sum_upair(p: UPair&lt;u128&gt;) -&gt; u128 {
+    match p {
+        UPair::Pair(v1, v2) =&gt; add(v1, v2),
+    }
+}</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="pillars" class="section alt">
       <div class="container">
         <p class="eyebrow">SPECIFICATION</p>
         <h2>Core design pillars</h2>
@@ -106,6 +370,33 @@
             <h3>ASD-STE100 Documentation</h3>
             <p>Automated checks enforce Simplified Technical English across project documentation and release notes.</p>
           </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="studio" class="section">
+      <div class="container studio-grid">
+        <div>
+          <p class="eyebrow">IN DEVELOPMENT</p>
+          <h2>Apollo Studio</h2>
+          <p class="lead">
+            Apollo Studio is a desktop editor for Apollo, built in Rust with Iced.
+            It uses the same editor interface as this playground, and it checks each file again as you type.
+          </p>
+          <ul class="studio-list">
+            <li><strong>Goals and holes</strong> with expected types and local variables.</li>
+            <li><strong>Usage lens</strong> that compares declared and actual multiplicities.</li>
+            <li><strong>Match explainer</strong> for motives, reverted locals, and impossible arms.</li>
+            <li><strong>Type search</strong>, go to definition, and find references.</li>
+            <li><strong>Rust map</strong> that links each declaration to its extracted Rust.</li>
+          </ul>
+        </div>
+        <div class="code-card studio-card" aria-hidden="true">
+          <div class="code-head"><span>Apollo Studio</span><span>PREVIEW</span></div>
+          <div class="studio-mock">
+            <div class="studio-side"><span class="ok">fn add</span><span class="ok">theorem add_comm</span><span class="warn">fn double</span><span class="ok">enum Vec</span></div>
+            <div class="studio-main"><pre><code>succ(k, ih) =&gt; ?step,</code></pre><div class="studio-goal">?step : Nat<br>ω k : Nat<br>ω ih : Nat</div></div>
+          </div>
         </div>
       </div>
     </section>
@@ -171,7 +462,8 @@
         <h2>Check proofs and extract Rust in your browser</h2>
         <p class="lead">
           The browser runs <code>apollo-wasm.wasm</code> locally with zero server calls.
-          Select an example, edit the Apollo source, and press <code>Ctrl+Enter</code> to extract <code>#![no_std]</code> Rust.
+          Select an example and edit the Apollo source.
+          The playground checks the file as you type, lists each problem and goal, and shows the type at the cursor.
         </p>
 
         <div class="pg-shell" data-mobile-tab="editor">
@@ -221,10 +513,35 @@
             </div>
           </div>
 
+          <div class="pg-panel">
+            <div class="pg-panel-tabs" role="tablist" aria-label="Analysis views">
+              <button class="pg-panel-tab active" type="button" role="tab" data-panel="problems" aria-selected="true">Problems <span id="pg-count-problems" class="pg-count">0</span></button>
+              <button class="pg-panel-tab" type="button" role="tab" data-panel="goals" aria-selected="false">Goals <span id="pg-count-goals" class="pg-count">0</span></button>
+              <button class="pg-panel-tab" type="button" role="tab" data-panel="outline" aria-selected="false">Outline <span id="pg-count-outline" class="pg-count">0</span></button>
+            </div>
+            <div id="pg-panel-body" class="pg-panel-body" role="tabpanel"></div>
+            <div id="pg-cursor" class="pg-cursor">Move the cursor in the editor to see the type at that position.</div>
+          </div>
+
           <div class="pg-footer">
             <span id="pg-meta">Initializing WebAssembly module...</span>
             <span class="pg-shortcut">Shortcut: <code>Ctrl+Enter</code> / <code>Cmd+Enter</code></span>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="docs" class="section alt">
+      <div class="container">
+        <p class="eyebrow">DOCUMENTATION</p>
+        <h2>Read the reference</h2>
+        <div class="card-grid doc-grid">
+          <a class="card link-card" href="docs/indexed-families.html"><h3>Indexed Families</h3><p>Index telescopes, absurd arms, constructor holes, and extraction.</p></a>
+          <a class="card link-card" href="docs/tooling.html"><h3>Editor Tooling</h3><p>Holes, item facts, incremental sessions, and type search.</p></a>
+          <a class="card link-card" href="docs/proof-automation.html"><h3>Proof Automation</h3><p>The <code>auto</code> tactic, its decision procedure, and its limits.</p></a>
+          <a class="card link-card" href="docs/kernel-design.html"><h3>Kernel Design</h3><p>The trusted core: terms, evaluation, multiplicities, and cubical rules.</p></a>
+          <a class="card link-card" href="docs/glossary.html"><h3>Glossary</h3><p>The approved Technical Names for all Apollo documentation.</p></a>
+          <a class="card link-card" href="changelog.html"><h3>Changelog</h3><p>Each release of Apollo and what it changed.</p></a>
         </div>
       </div>
     </section>
@@ -234,14 +551,15 @@
     <div class="container footer-inner">
       <p>Apollo Contributors · Licensed under Apache-2.0</p>
       <p>
-        <a href="https://github.com/collide2954/apollo/blob/main/docs/kernel-design.md">Kernel Design</a>
+        <a href="docs/index.html">Docs</a>
         ·
-        <a href="https://github.com/collide2954/apollo/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="changelog.html">Changelog</a>
         ·
         <a href="https://collide2954.github.io/type-theory-is-easy/">Type Theory Is Easy</a>
       </p>
     </div>
   </footer>
+  <script type="module" src="tour.js"></script>
   <script type="module" src="playground.js"></script>
 </body>
 </html>

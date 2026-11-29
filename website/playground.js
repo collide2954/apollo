@@ -256,8 +256,30 @@ fn sum_upair(1 p: UPair(Nat)) -> Nat {
 }
 `,
   },
-  vectors: {
-    label: "Length-Indexed Vectors",
+  holes: {
+    label: "Holes and Goals",
+    code: `// Write ? or ?name for an unfinished part.
+// The Goals tab shows the expected type and the locals of each hole.
+fn double(1 n: Nat) -> Nat {
+    match n {
+        zero => zero,
+        succ(k, ih) => ?step,
+    }
+}
+
+enum Vec(0 A: Type 0) : (0 n: Nat) {
+    Nil : Vec(A, zero),
+    Cons(0 m: Nat, ω head: A, ω tail: Vec(A, m)) : Vec(A, succ(m)),
+}
+
+fn head(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -> A {
+    match v {
+        Vec::Cons(_, h, t) => ?,
+    }
+}
+`,
+  },
+  vectors: {    label: "Length-Indexed Vectors",
     code: `// The index n tracks the length. head and tail need no Nil arm.
 enum Vec(0 A: Type 0) : (0 n: Nat) {
     Nil : Vec(A, zero),
@@ -364,6 +386,29 @@ function readInitialSource() {
   return PRESETS.arithmetic.code;
 }
 
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) {
+    node.className = className;
+  }
+  if (text !== undefined) {
+    node.textContent = text;
+  }
+  return node;
+}
+
+function innermost(entries, caret) {
+  let best = null;
+  for (const entry of entries) {
+    if (entry.start <= caret && caret < entry.end) {
+      if (!best || entry.end - entry.start < best.end - best.start) {
+        best = entry;
+      }
+    }
+  }
+  return best;
+}
+
 function initPlayground() {
   const shell = document.querySelector(".pg-shell");
   const editor = document.getElementById("pg-source");
@@ -379,6 +424,9 @@ function initPlayground() {
   const tabEditor = document.getElementById("pg-tab-editor");
   const tabOutput = document.getElementById("pg-tab-output");
   const tabDot = document.getElementById("pg-tab-dot");
+  const panelBody = document.getElementById("pg-panel-body");
+  const cursorInfo = document.getElementById("pg-cursor");
+  const panelTabs = [...document.querySelectorAll(".pg-panel-tab")];
 
   if (!editor || !output || !status || !meta || !presetSelect) {
     return;
@@ -413,6 +461,10 @@ function initPlayground() {
 
   let wasmModule = null;
   let lastRust = "";
+  let mode = "build";
+  let analysis = null;
+  let panel = "problems";
+  let timer = null;
 
   function setStatus(kind, label, detail) {
     status.className = `pg-badge ${kind}`;
@@ -423,53 +475,154 @@ function initPlayground() {
     meta.textContent = detail;
   }
 
-  function execute(command, switchTab = false) {
+  function jump(entry) {
+    setMobileTab("editor");
+    editor.focus();
+    editor.setSelectionRange(entry.start, entry.end);
+    showCursor();
+  }
+
+  function row(entry, title, detail, kind) {
+    const item = element("button", `pg-row ${kind}`);
+    item.type = "button";
+    item.append(element("span", "pg-row-loc", `${entry.line}:${entry.column}`));
+    item.append(element("span", "pg-row-title", title));
+    if (detail) {
+      item.append(element("span", "pg-row-detail", detail));
+    }
+    item.addEventListener("click", () => jump(entry));
+    return item;
+  }
+
+  function renderPanel() {
+    if (!panelBody) {
+      return;
+    }
+    panelBody.replaceChildren();
+    const data = analysis || { diagnostics: [], goals: [], outline: [] };
+    const goals = data.goals.filter((g) => g.origin === "hole");
+    const counts = { problems: data.diagnostics.length, goals: goals.length, outline: data.outline.length };
+    for (const [key, value] of Object.entries(counts)) {
+      const badge = document.getElementById(`pg-count-${key}`);
+      if (badge) {
+        badge.textContent = String(value);
+      }
+    }
+    let rows = [];
+    if (panel === "problems") {
+      rows = data.diagnostics.map((d) => row(d, d.message, d.item ? `in ${d.item}` : "", d.severity));
+    } else if (panel === "goals") {
+      rows = goals.map((g) => {
+        const locals = g.locals.map((l) => `${l.mult} ${l.name} : ${l.ty}`).join("   ");
+        const name = g.label ? `?${g.label}` : "?";
+        return row(g, `${name} : ${g.expected ?? "unknown"}`, locals, "goal");
+      });
+    } else {
+      rows = data.outline.map((o) => row(o, `${o.kind} ${o.name}`, o.signature ?? "", o.status));
+    }
+    if (rows.length === 0) {
+      const empty = { problems: "No problems.", goals: "No holes. Write ? to add one.", outline: "No items." };
+      rows = [element("p", "pg-empty", empty[panel])];
+    }
+    panelBody.append(...rows);
+  }
+
+  function showCursor() {
+    if (!cursorInfo || !analysis) {
+      return;
+    }
+    const caret = editor.selectionStart ?? 0;
+    const goal = innermost(analysis.goals.filter((g) => g.origin === "hole"), caret);
+    if (goal) {
+      cursorInfo.textContent = `goal ${goal.label ? `?${goal.label}` : "?"} : ${goal.expected ?? "unknown"}`;
+      return;
+    }
+    const ty = innermost(analysis.types, caret);
+    if (ty) {
+      const text = editor.value.slice(ty.start, ty.end).replace(/\s+/g, " ");
+      const short = text.length > 40 ? `${text.slice(0, 37)}...` : text;
+      cursorInfo.textContent = `${short} : ${ty.ty}${ty.mult ? `   (multiplicity ${ty.mult})` : ""}`;
+    } else {
+      cursorInfo.textContent = "No type at the cursor.";
+    }
+  }
+
+  function render(res, elapsed) {
+    analysis = res;
+    renderPanel();
+    showCursor();
+    const t = res.trust;
+    const summary = `${t.functions} fns · ${t.theorems} theorems · ${t.data_types} types · ${t.auto_proofs} auto · ${elapsed} ms`;
+    const errors = res.diagnostics.filter((d) => d.severity === "error");
+    lastRust = res.rust || "";
+    if (errors.length > 0) {
+      output.textContent = errors.map((d) => `playground.ap:${d.line}:${d.column}: error: ${d.message}`).join("\n");
+      setStatus("err", `${errors.length} ERROR${errors.length === 1 ? "" : "S"}`, summary);
+    } else if (mode === "build" && res.rust !== null) {
+      output.textContent = lastRust;
+      setStatus("ok", "BUILT RUST", summary);
+    } else if (res.rust === null) {
+      output.textContent = `Rust extraction failed:\n${res.rust_error}`;
+      setStatus("err", "EXTRACTION", summary);
+    } else {
+      output.textContent = `Checked with no errors.\n\nClick "Build Rust" to extract #![no_std] Rust code.`;
+      setStatus("ok", "CHECKED", summary);
+    }
+  }
+
+  function execute(nextMode, switchTab = false) {
+    mode = nextMode;
     if (!wasmModule) {
       setStatus("loading", "LOADING WASM", "Wait for the Apollo WebAssembly module to finish loading.");
       return;
     }
     const started = performance.now();
     try {
-      const res = runApolloWasm(wasmModule, command, editor.value);
-      const elapsed = Math.max(0.1, performance.now() - started).toFixed(1);
-      if (res.ok) {
-        const summary = `${res.decl_count ?? 0} decls · ${res.data_count ?? 0} ADTs · ${res.theorem_count ?? 0} erased proofs · ${elapsed} ms`;
-        if (command === "build") {
-          lastRust = res.rust || "";
-          output.textContent = lastRust;
-          setStatus("ok", "BUILT RUST", summary);
-        } else {
-          output.textContent = `${res.message}\n\nClick "Build Rust" to extract #![no_std] Rust code.`;
-          setStatus("ok", "CHECKED", summary);
-        }
-      } else {
-        lastRust = "";
-        output.textContent = `playground.ap:${res.line}:${res.column}: error (${res.stage}):\n${res.message}`;
-        setStatus("err", `ERROR (${res.stage.toUpperCase()})`, `line ${res.line}, col ${res.column} · ${elapsed} ms`);
-      }
-      if (switchTab) {
-        setMobileTab("output");
-      }
+      const res = runApolloWasm(wasmModule, "analyze", editor.value);
+      render(res, Math.max(0.1, performance.now() - started).toFixed(1));
     } catch (err) {
       lastRust = "";
       output.textContent = String(err);
       setStatus("err", "RUNTIME ERROR", "WebAssembly execution failed.");
-      if (switchTab) {
-        setMobileTab("output");
-      }
     }
+    if (switchTab) {
+      setMobileTab("output");
+    }
+  }
+
+  for (const tab of panelTabs) {
+    tab.addEventListener("click", () => {
+      panel = tab.dataset.panel;
+      for (const other of panelTabs) {
+        const active = other === tab;
+        other.classList.toggle("active", active);
+        other.setAttribute("aria-selected", String(active));
+      }
+      renderPanel();
+    });
   }
 
   presetSelect.addEventListener("change", () => {
     const chosen = PRESETS[presetSelect.value];
     if (chosen) {
       editor.value = chosen.code;
-      execute("build");
+      execute(presetSelect.value === "holes" ? "check" : "build");
+      if (presetSelect.value === "holes") {
+        panelTabs.find((t) => t.dataset.panel === "goals")?.click();
+      }
     }
   });
 
   checkBtn.addEventListener("click", () => execute("check", true));
   buildBtn.addEventListener("click", () => execute("build", true));
+
+  editor.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => execute(mode), 450);
+  });
+  for (const name of ["click", "keyup", "select"]) {
+    editor.addEventListener(name, showCursor);
+  }
 
   omegaBtn.addEventListener("click", () => {
     setMobileTab("editor");
@@ -478,6 +631,7 @@ function initPlayground() {
     editor.value = `${editor.value.slice(0, start)}ω${editor.value.slice(end)}`;
     editor.focus();
     editor.setSelectionRange(start + 1, start + 1);
+    execute(mode);
   });
 
   copyBtn.addEventListener("click", async () => {
@@ -518,15 +672,19 @@ function initPlayground() {
   editor.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
-      execute("build");
+      execute("build", true);
     }
   });
 
+  renderPanel();
   setStatus("loading", "LOADING WASM", "Compiling apollo-wasm.wasm locally in your browser...");
   loadWasmModule("./apollo-wasm.wasm")
     .then((mod) => {
       wasmModule = mod;
-      execute("build");
+      execute(presetSelect.value === "holes" ? "check" : "build");
+      if (presetSelect.value === "holes") {
+        panelTabs.find((t) => t.dataset.panel === "goals")?.click();
+      }
     })
     .catch((err) => {
       output.textContent = `Could not load apollo-wasm.wasm.\nBuild locally with:\n  cargo build --release --target wasm32-wasip1 -p apollo-wasm\n  cp target/wasm32-wasip1/release/apollo-wasm.wasm website/\n\nDetails: ${err}`;

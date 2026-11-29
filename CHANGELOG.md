@@ -8,6 +8,13 @@ This project uses Semantic Versioning.
 ### Added
 
 - Add `Analysis::stats` with the check time, the core term size, and the `auto` proof count of each item in `apollo-query`.
+- Add the `analyze` command to `apollo-wasm`, which returns diagnostics, goals, an outline, types, and match traces as JSON.
+- Add `cargo xtask site`, which converts the documentation and the changelog to HTML pages for the website.
+- Add a feature tour, an Apollo Studio section, documentation pages, and an analysis panel to the website playground.
+
+### Fixed
+
+- Close a mutation test gap in the elaboration of path constructor boundaries.
 
 ## [0.14.0] - 2026-11-28
 

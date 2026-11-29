@@ -152,9 +152,7 @@ impl Elaborator {
         let base = self.locals.len();
         let res = self.push_telescope(params);
         if res.is_err() {
-            for _ in base..self.locals.len() {
-                self.pop_binding();
-            }
+            self.pop_to(base);
         }
         res
     }
@@ -265,29 +263,20 @@ impl Elaborator {
             }
             let mut fields = Vec::with_capacity(variant.fields.len());
             let mut checked_fields = Vec::with_capacity(variant.fields.len());
-            let mut pushed = 0_usize;
+            let base = self.locals.len();
             for field in &variant.fields {
-                let ty_id = match self.elab_expr(&field.ty, None) {
-                    Ok(id) => id,
+                let typed = self
+                    .elab_expr(&field.ty, None)
+                    .and_then(|ty_id| self.eval_in_ctx(ty_id, field.span).map(|val| (ty_id, val)));
+                let (ty_id, ty_val) = match typed {
+                    Ok(pair) => pair,
                     Err(err) => {
-                        for _ in 0..pushed {
-                            self.pop_binding();
-                        }
-                        return Err(err);
-                    }
-                };
-                let ty_val = match self.eval_in_ctx(ty_id, field.span) {
-                    Ok(val) => val,
-                    Err(err) => {
-                        for _ in 0..pushed {
-                            self.pop_binding();
-                        }
+                        self.pop_to(base);
                         return Err(err);
                     }
                 };
                 let mult = to_mult(field.mult);
                 let _ = self.push_binder(&field.name, ty_val, Multiplicity::Many);
-                pushed += 1;
                 fields.push(FieldDecl {
                     mult,
                     ty: ty_id,
@@ -300,9 +289,7 @@ impl Elaborator {
                 });
             }
             let indices_res = self.variant_indices(data, self_id, param_vars, variant);
-            for _ in 0..pushed {
-                self.pop_binding();
-            }
+            self.pop_to(base);
             ctors.push(CtorDecl {
                 fields,
                 indices: indices_res?,
@@ -344,19 +331,16 @@ impl Elaborator {
             let Some(path_ast) = &variant.path else {
                 continue;
             };
-            let mut pushed = 0_usize;
+            let base = self.locals.len();
             for (field_ast, field_decl) in variant.fields.iter().zip(&ctor.fields) {
                 let ty_val = match self.eval_in_ctx(field_decl.ty, field_ast.span) {
                     Ok(val) => val,
                     Err(err) => {
-                        for _ in 0..pushed {
-                            self.pop_binding();
-                        }
+                        self.pop_to(base);
                         return Err(err);
                     }
                 };
                 let _ = self.push_binder(&field_ast.name, ty_val, Multiplicity::Many);
-                pushed += 1;
             }
             let boundary_res = self
                 .elab_expr(&path_ast.left, Some(&data_ty))
@@ -364,9 +348,7 @@ impl Elaborator {
                     self.elab_expr(&path_ast.right, Some(&data_ty))
                         .map(|right| PathBoundary { left, right })
                 });
-            for _ in 0..pushed {
-                self.pop_binding();
-            }
+            self.pop_to(base);
             ctor.boundary = Some(boundary_res?);
         }
         Ok(())
@@ -658,9 +640,7 @@ impl Elaborator {
             let res = self
                 .push_motive_binders(spec.id, decl, params, names, spec.span)
                 .and_then(|()| self.elab_expr(motive_expr, None));
-            for _ in base..self.locals.len() {
-                self.pop_binding();
-            }
+            self.pop_to(base);
             return Ok((res?, Vec::new()));
         }
         let Some(goal) = spec.expected else {

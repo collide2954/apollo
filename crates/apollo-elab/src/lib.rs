@@ -375,6 +375,12 @@ impl Elaborator {
         dim
     }
 
+    pub(crate) fn pop_to(&mut self, base: usize) {
+        for _ in base..self.locals.len() {
+            self.pop_binding();
+        }
+    }
+
     pub(crate) fn pop_binding(&mut self) {
         self.ctx.pop();
         let _ = self.env.pop();

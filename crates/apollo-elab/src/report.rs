@@ -278,9 +278,7 @@ impl Checker {
 
 impl Elaborator {
     pub(crate) fn reset_scope(&mut self) {
-        for _ in 0..self.locals.len() {
-            self.pop_binding();
-        }
+        self.pop_to(0);
         self.pending_inductive = None;
     }
 }

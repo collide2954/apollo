@@ -1,0 +1,59 @@
+// Nested patterns compile to the kernel eliminators.
+// The first arm that matches wins, and Apollo reports missing and unreachable arms.
+
+enum List(0 A: Type 0) {
+    Nil,
+    Cons(ω head: A, ω tail: List(A)),
+}
+
+enum Vec(0 A: Type 0) : (0 n: Nat) {
+    Nil : Vec(A, zero),
+    Cons(0 m: Nat, ω head: A, ω tail: Vec(A, m)) : Vec(A, succ(m)),
+}
+
+struct Point {
+    ω x: Nat,
+    ω y: Nat,
+}
+
+fn minus_two(ω n: Nat) -> Nat {
+    match n {
+        succ(succ(k)) => k,
+        _ => zero,
+    }
+}
+
+fn is_small(ω n: Nat) -> Bool {
+    match n {
+        zero | succ(zero) => true,
+        _ => false,
+    }
+}
+
+fn second_or(0 A: Type 0, ω xs: List(A), ω fallback: A) -> A {
+    match xs {
+        List::Cons(_, List::Cons(y, _)) => y,
+        _ => fallback,
+    }
+}
+
+fn both(ω p: Sigma(1 _: Bool, Bool)) -> Bool {
+    match p {
+        (true, true) => true,
+        _ => false,
+    }
+}
+
+fn on_axis(ω p: Point) -> Bool {
+    match p {
+        Point { x: zero, y: _ } | Point { x: _, y: zero } => true,
+        _ => false,
+    }
+}
+
+// The outer index rules out Nil at both levels, so no Nil arm is needed.
+fn second(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(succ(n)))) -> A {
+    match v {
+        Vec::Cons(_, _, Vec::Cons(_, y, _)) => y,
+    }
+}

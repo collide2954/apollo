@@ -618,3 +618,73 @@ fn extracted_indexed_vectors_compile_and_execute_correctly() {
     let _ = fs::remove_dir_all(&dir);
     assert!(run.is_ok_and(|r| r.status.success()));
 }
+
+const PATTERNS_DRIVER: &str = r"
+    use apollo_patterns::{List, Point, Vec as V};
+
+    fn main() {
+        assert_eq!(apollo_patterns::minus_two(7), 5);
+        assert_eq!(apollo_patterns::minus_two(1), 0);
+        assert!(apollo_patterns::is_small(1) && !apollo_patterns::is_small(2));
+        let xs = List::Cons(1_u128, Box::new(List::Cons(2, Box::new(List::Nil))));
+        assert_eq!(apollo_patterns::second_or(xs, 9), 2);
+        assert_eq!(apollo_patterns::second_or(List::Cons(1_u128, Box::new(List::Nil)), 9), 9);
+        assert!(apollo_patterns::both((true, true)) && !apollo_patterns::both((true, false)));
+        assert!(apollo_patterns::on_axis(Point { x: 0, y: 3 }));
+        assert!(!apollo_patterns::on_axis(Point { x: 2, y: 3 }));
+        let v = V::Cons('a', Box::new(V::Cons('b', Box::new(V::Nil))));
+        assert_eq!(apollo_patterns::second(v), 'b');
+    }
+";
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn extracted_nested_patterns_compile_and_execute_correctly() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/patterns.ap");
+    let src = fs::read_to_string(&path).unwrap_or_default();
+    let code = apollo_codegen::compile_source(&src);
+    assert!(code.is_ok(), "codegen failed: {:?}", code.err());
+    let code = code.unwrap_or_default();
+
+    let dir = std::env::temp_dir().join(format!("apollo-codegen-patterns-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let (lib_rs, rlib, driver_rs) = (
+        dir.join("patterns.rs"),
+        dir.join("libapollo_patterns.rlib"),
+        dir.join("driver.rs"),
+    );
+    let exe = dir.join(if cfg!(windows) {
+        "driver.exe"
+    } else {
+        "driver"
+    });
+    assert!(fs::write(&lib_rs, &code).is_ok() && fs::write(&driver_rs, PATTERNS_DRIVER).is_ok());
+    let base = ["--edition=2024", "-D", "warnings"];
+    let lib = rustc(
+        &[
+            &base[..],
+            &["--crate-type=lib", "--crate-name", "apollo_patterns", "-o"],
+        ]
+        .concat(),
+        &[rlib.as_os_str(), lib_rs.as_os_str()],
+    );
+    assert!(
+        lib.status.success(),
+        "{code}\n{}",
+        String::from_utf8_lossy(&lib.stderr)
+    );
+    let extern_arg = format!("apollo_patterns={}", rlib.display());
+    let bin = rustc(
+        &[&base[..], &["--extern", &extern_arg, "-o"]].concat(),
+        &[exe.as_os_str(), driver_rs.as_os_str()],
+    );
+    assert!(
+        bin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bin.stderr)
+    );
+    let run = Command::new(&exe).output();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(run.is_ok_and(|r| r.status.success()));
+}

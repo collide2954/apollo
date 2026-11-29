@@ -279,7 +279,46 @@ fn head(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -> A {
 }
 `,
   },
-  vectors: {    label: "Length-Indexed Vectors",
+  patterns: {
+    label: "Nested Patterns",
+    code: `// Nested patterns, wildcards, pairs, and alternatives.
+// Remove the last arm of minus_two to see the missing pattern.
+enum List(0 A: Type 0) {
+    Nil,
+    Cons(ω head: A, ω tail: List(A)),
+}
+
+fn minus_two(ω n: Nat) -> Nat {
+    match n {
+        succ(succ(k)) => k,
+        _ => zero,
+    }
+}
+
+fn is_small(ω n: Nat) -> Bool {
+    match n {
+        zero | succ(zero) => true,
+        _ => false,
+    }
+}
+
+fn second_or(0 A: Type 0, ω xs: List(A), ω fallback: A) -> A {
+    match xs {
+        List::Cons(_, List::Cons(y, _)) => y,
+        _ => fallback,
+    }
+}
+
+fn both(ω p: Sigma(1 _: Bool, Bool)) -> Bool {
+    match p {
+        (true, true) => true,
+        _ => false,
+    }
+}
+`,
+  },
+  vectors: {
+    label: "Length-Indexed Vectors",
     code: `// The index n tracks the length. head and tail need no Nil arm.
 enum Vec(0 A: Type 0) : (0 n: Nat) {
     Nil : Vec(A, zero),

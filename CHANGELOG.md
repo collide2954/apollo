@@ -7,6 +7,9 @@ This project uses Semantic Versioning.
 
 ### Added
 
+- Add nested constructor patterns, wildcard and variable arms, pair patterns, and or-patterns in `apollo-syntax` and `apollo-elab`.
+- Add a pattern matrix compiler that reports a missing pattern for each non-exhaustive match and an error for each unreachable arm.
+- Add `examples/patterns.ap`, `docs/pattern-matching.md`, and the `patterns` playground preset.
 - Add `Analysis::stats` with the check time, the core term size, and the `auto` proof count of each item in `apollo-query`.
 - Add the `analyze` command to `apollo-wasm`, which returns diagnostics, goals, an outline, types, and match traces as JSON.
 - Add `cargo xtask site`, which converts the documentation and the changelog to HTML pages for the website.

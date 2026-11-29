@@ -42,7 +42,7 @@ Extract verified `#![no_std]` Rust code from the data type example:
 cargo run -p apollo-cli -- build examples/data.ap
 ```
 
-You can also build `examples/vectors.ap`, `examples/auto.ap`, `examples/hits.ap`, `examples/univalence.ap`, `examples/arithmetic.ap`, and `examples/extractable.ap`.
+You can also build `examples/patterns.ap`, `examples/vectors.ap`, `examples/auto.ap`, `examples/hits.ap`, `examples/univalence.ap`, `examples/arithmetic.ap`, and `examples/extractable.ap`.
 
 Prove a goal with the built-in `auto` tactic:
 
@@ -71,6 +71,19 @@ fn head(0 A: Type 0, 0 n: Nat, ω v: Vec(A, succ(n))) -> A {
 
 The `Nil` arm cannot occur, so you can leave it out.
 Refer to `docs/indexed-families.md` for holes, generalization, and extraction.
+
+Match more than one level at a time with nested patterns:
+
+```apollo
+fn is_small(ω n: Nat) -> Bool {
+    match n {
+        zero | succ(zero) => true,
+        _ => false,
+    }
+}
+```
+
+Refer to `docs/pattern-matching.md` for coverage, alternatives, and pair patterns.
 
 Write `?` or `?name` to mark an unfinished part of a declaration:
 

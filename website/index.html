@@ -89,6 +89,7 @@
           <div class="tour-tabs" role="tablist" aria-label="Apollo features">
             <button class="tour-tab active" type="button" role="tab" id="tour-tab-vectors" aria-controls="tour-panel-vectors" aria-selected="true">Indexed Vectors</button>
             <button class="tour-tab" type="button" role="tab" id="tour-tab-holes" aria-controls="tour-panel-holes" aria-selected="false">Holes and Goals</button>
+            <button class="tour-tab" type="button" role="tab" id="tour-tab-patterns" aria-controls="tour-panel-patterns" aria-selected="false">Nested Patterns</button>
             <button class="tour-tab" type="button" role="tab" id="tour-tab-identity" aria-controls="tour-panel-identity" aria-selected="false">Linear Ownership</button>
             <button class="tour-tab" type="button" role="tab" id="tour-tab-auto" aria-controls="tour-panel-auto" aria-selected="false">Proof Automation</button>
             <button class="tour-tab" type="button" role="tab" id="tour-tab-univalence" aria-controls="tour-panel-univalence" aria-selected="false">Univalence</button>
@@ -175,6 +176,51 @@ pub fn append&lt;A&gt;(xs: Vec&lt;A&gt;, ys: Vec&lt;A&gt;) -&gt; Vec&lt;A&gt; {
   ω ih : Nat
 
 error: 'double' has 1 unfilled hole</code></pre>
+              </div>
+            </div>
+          </div>
+          <div class="tour-panel" id="tour-panel-patterns" role="tabpanel" aria-labelledby="tour-tab-patterns" hidden>
+            <div class="tour-copy">
+              <p>Match several levels at once, with wildcards, pairs, and alternatives. Apollo names a missing case such as <code>succ(succ(_))</code> and rejects arms that can never match.</p>
+              <a class="button secondary" href="?example=patterns#playground" data-example="patterns">Open in Playground</a>
+            </div>
+            <div class="tour-code">
+              <div class="code-card">
+                <div class="code-head"><span>patterns.ap</span><span>APOLLO SOURCE</span></div>
+                <pre><code>enum List(0 A: Type 0) {
+    Nil,
+    Cons(ω head: A, ω tail: List(A)),
+}
+
+fn second_or(0 A: Type 0, ω xs: List(A), ω fallback: A) -&gt; A {
+    match xs {
+        List::Cons(_, List::Cons(y, _)) =&gt; y,
+        _ =&gt; fallback,
+    }
+}
+
+fn both(ω p: Sigma(1 _: Bool, Bool)) -&gt; Bool {
+    match p {
+        (true, true) =&gt; true,
+        _ =&gt; false,
+    }
+}</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head"><span>patterns.rs</span><span>EXTRACTED RUST</span></div>
+                <pre><code>pub fn second_or&lt;A&gt;(xs: List&lt;A&gt;, fallback: A) -&gt; A {
+    match xs {
+        List::Nil =&gt; fallback,
+        List::Cons(_v2, v3) =&gt; match *v3 {
+            List::Nil =&gt; fallback,
+            List::Cons(v5, _v6) =&gt; v5,
+        },
+    }
+}
+
+pub fn both(p: (bool, bool)) -&gt; bool {
+    if p.0 { if p.1 { true } else { false } } else { false }
+}</code></pre>
               </div>
             </div>
           </div>
@@ -537,6 +583,7 @@ pub fn sum_upair(p: UPair&lt;u128&gt;) -&gt; u128 {
         <h2>Read the reference</h2>
         <div class="card-grid doc-grid">
           <a class="card link-card" href="docs/indexed-families.html"><h3>Indexed Families</h3><p>Index telescopes, absurd arms, constructor holes, and extraction.</p></a>
+          <a class="card link-card" href="docs/pattern-matching.html"><h3>Pattern Matching</h3><p>Nested patterns, coverage witnesses, and how arms compile.</p></a>
           <a class="card link-card" href="docs/tooling.html"><h3>Editor Tooling</h3><p>Holes, item facts, incremental sessions, and type search.</p></a>
           <a class="card link-card" href="docs/proof-automation.html"><h3>Proof Automation</h3><p>The <code>auto</code> tactic, its decision procedure, and its limits.</p></a>
           <a class="card link-card" href="docs/kernel-design.html"><h3>Kernel Design</h3><p>The trusted core: terms, evaluation, multiplicities, and cubical rules.</p></a>

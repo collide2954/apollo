@@ -44,6 +44,10 @@ Use these exact terms consistently in all documentation files.
 - **Goal**: The expected type and the local variables at a hole, an `auto` call, or a match arm.
 - **Check Report**: The result of `check_source_all`, with one item report for each item of a module.
 - **Item Fact**: A record from elaboration, for example a name resolution, a type, a goal, or a binder usage.
+- **Nested Pattern**: A pattern that has a constructor pattern inside a field of another constructor pattern.
+- **Pattern Matrix**: The table of arms and columns that the elaborator splits to compile nested patterns.
+- **Witness**: An example value that no arm of a `match` covers, for example `succ(succ(_))`.
+- **Or-Pattern**: A pattern that joins alternatives with a bar, for example `zero | succ(zero)`.
 - **Match Trace**: A record of the motive, the reverted locals, and the arm statuses of one `match`.
 - **Workspace**: The Cargo multi-crate project structure for Apollo.
 - **Crate**: A single Rust library or binary package in the workspace.

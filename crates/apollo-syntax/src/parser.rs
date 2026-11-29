@@ -1091,28 +1091,54 @@ impl<'a> Parser<'a> {
                 scrut: Box::new(scrut),
                 motive,
                 arms,
+                missing: Vec::new(),
             },
             span: start.merge(end),
         })
     }
 
     fn parse_match_arm(&mut self) -> Result<MatchArm, ParseError> {
-        let pat = self.parse_pattern()?;
-        let start = pattern_span(&pat);
+        let pat = self.parse_pattern_or()?;
+        let start = pat.span();
         let _ = self.expect(&TokenKind::FatArrow, "'=>'")?;
         let body = self.parse_expr()?;
         let span = start.merge(body.span);
         Ok(MatchArm { pat, body, span })
     }
 
+    fn parse_pattern_or(&mut self) -> Result<Pattern, ParseError> {
+        let first = self.parse_pattern()?;
+        if !self.check(&TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let mut alts = vec![first];
+        while self.check(&TokenKind::Pipe) {
+            let _ = self.advance();
+            alts.push(self.parse_pattern()?);
+        }
+        let span = alts[0].span().merge(alts[alts.len() - 1].span());
+        Ok(Pattern::Or { alts, span })
+    }
+
+    fn parse_pattern_list(&mut self) -> Result<(Vec<Pattern>, Span), ParseError> {
+        let _ = self.expect(&TokenKind::LParen, "'('")?;
+        let mut items = Vec::new();
+        while !self.check(&TokenKind::RParen) {
+            items.push(self.parse_pattern_or()?);
+            if self.check(&TokenKind::Comma) {
+                let _ = self.advance();
+            } else {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RParen, "')'")?;
+        Ok((items, end))
+    }
+
     fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
         let token = self.peek().clone();
         match token.kind {
-            TokenKind::LParen => {
-                let start = self.advance().span;
-                let end = self.expect(&TokenKind::RParen, "')'")?;
-                Ok(Pattern::Unit(start.merge(end)))
-            }
+            TokenKind::LParen => self.parse_paren_pattern(token.span),
             TokenKind::True => {
                 let _ = self.advance();
                 Ok(Pattern::True(token.span))
@@ -1128,7 +1154,7 @@ impl<'a> Parser<'a> {
             TokenKind::Succ => {
                 let start = self.advance().span;
                 let _ = self.expect(&TokenKind::LParen, "'('")?;
-                let pred = self.expect_binder("predecessor binder")?;
+                let pred = self.parse_pattern_or()?;
                 let ih = if self.check(&TokenKind::Comma) {
                     let _ = self.advance();
                     Some(self.expect_binder("induction hypothesis binder")?)
@@ -1137,18 +1163,38 @@ impl<'a> Parser<'a> {
                 };
                 let end = self.expect(&TokenKind::RParen, "')'")?;
                 Ok(Pattern::Succ {
-                    pred,
+                    pred: Box::new(pred),
                     ih,
                     span: start.merge(end),
                 })
             }
-            TokenKind::Ident(type_name) => self.parse_data_pattern(type_name, token.span),
+            TokenKind::Ident(name) => self.parse_data_pattern(name, token.span),
             _ => Err(ParseError::UnexpectedToken {
-                expected: "pattern ('()', 'true', 'false', 'zero', 'succ', or data pattern)"
-                    .to_owned(),
+                expected: "pattern".to_owned(),
                 span: token.span,
             }),
         }
+    }
+
+    fn parse_paren_pattern(&mut self, start: Span) -> Result<Pattern, ParseError> {
+        let _ = self.advance();
+        if self.check(&TokenKind::RParen) {
+            let end = self.advance().span;
+            return Ok(Pattern::Unit(start.merge(end)));
+        }
+        let first = self.parse_pattern_or()?;
+        if !self.check(&TokenKind::Comma) {
+            let _ = self.expect(&TokenKind::RParen, "')'")?;
+            return Ok(first);
+        }
+        let _ = self.advance();
+        let second = self.parse_pattern_or()?;
+        let end = self.expect(&TokenKind::RParen, "')'")?;
+        Ok(Pattern::Pair {
+            first: Box::new(first),
+            second: Box::new(second),
+            span: start.merge(end),
+        })
     }
 
     fn parse_data_pattern(
@@ -1160,40 +1206,31 @@ impl<'a> Parser<'a> {
         if self.check(&TokenKind::ColonColon) {
             let _ = self.advance();
             let (ctor_name, ctor_span) = self.expect_ident("constructor name")?;
-            let mut binders = Vec::new();
-            let end = if self.check(&TokenKind::LParen) {
-                let _ = self.advance();
-                while !self.check(&TokenKind::RParen) {
-                    binders.push(self.expect_binder("pattern binder")?);
-                    if self.check(&TokenKind::Comma) {
-                        let _ = self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect(&TokenKind::RParen, "')'")?
+            let (args, end) = if self.check(&TokenKind::LParen) {
+                self.parse_pattern_list()?
             } else {
-                ctor_span
+                (Vec::new(), ctor_span)
             };
-            Ok(Pattern::Ctor {
+            return Ok(Pattern::Ctor {
                 type_name,
                 ctor_name,
                 name_span: start.merge(ctor_span),
-                binders,
+                args,
                 span: start.merge(end),
-            })
-        } else if self.check(&TokenKind::LBrace) {
+            });
+        }
+        if self.check(&TokenKind::LBrace) {
             let _ = self.advance();
             let mut fields = Vec::new();
             while !self.check(&TokenKind::RBrace) {
                 let (fname, fspan) = self.expect_ident("field name")?;
-                let binder = if self.check(&TokenKind::Colon) {
+                let pat = if self.check(&TokenKind::Colon) {
                     let _ = self.advance();
-                    self.expect_binder("field binder")?
+                    self.parse_pattern_or()?
                 } else {
-                    Ident::new(&fname, fspan)
+                    Pattern::Var(Ident::new(&fname, fspan))
                 };
-                fields.push((fname, binder));
+                fields.push((fname, pat));
                 if self.check(&TokenKind::Comma) {
                     let _ = self.advance();
                 } else {
@@ -1201,18 +1238,17 @@ impl<'a> Parser<'a> {
                 }
             }
             let end = self.expect(&TokenKind::RBrace, "'}'")?;
-            Ok(Pattern::Struct {
+            return Ok(Pattern::Struct {
                 type_name,
                 name_span: start,
                 fields,
                 span: start.merge(end),
-            })
-        } else {
-            Err(ParseError::UnexpectedToken {
-                expected: "'::' or '{' in pattern".to_owned(),
-                span: self.peek().span,
-            })
+            });
         }
+        if type_name == "_" {
+            return Ok(Pattern::Wild(start));
+        }
+        Ok(Pattern::Var(Ident::new(&type_name, start)))
     }
 
     fn parse_paren_expr(&mut self) -> Result<Expr, ParseError> {
@@ -1277,18 +1313,6 @@ fn split_var_app(expr: &Expr) -> Option<(Ident, Vec<Expr>)> {
         Some((Ident::new(name, cur.span), rev_args))
     } else {
         None
-    }
-}
-
-const fn pattern_span(pat: &Pattern) -> Span {
-    match pat {
-        Pattern::Unit(span)
-        | Pattern::True(span)
-        | Pattern::False(span)
-        | Pattern::Zero(span)
-        | Pattern::Succ { span, .. }
-        | Pattern::Ctor { span, .. }
-        | Pattern::Struct { span, .. } => *span,
     }
 }
 
@@ -1496,7 +1520,8 @@ mod tests {
         if let Ok(m) = ind_mod {
             assert_eq!(m.items.len(), 6);
         }
-        assert!(parse_expr("match x { bad => x }").is_err());
+        assert!(parse_expr("match x { bad => x }").is_ok());
+        assert!(parse_expr("match x { => x }").is_err());
     }
 
     #[test]
@@ -1725,7 +1750,7 @@ mod tests {
             return;
         };
         assert_eq!(
-            (text(pred.span), ih.as_ref().map(|i| text(i.span))),
+            (text(pred.span()), ih.as_ref().map(|i| text(i.span))),
             ("k", Some("ih"))
         );
     }
@@ -1770,18 +1795,16 @@ mod tests {
         else {
             return;
         };
-        assert!(
-            matches!(&arms[0].pat, Pattern::Ctor { name_span, binders, .. }
-            if *name_span == Span::new(10, 14) && binders[0].span == Span::new(15, 16))
-        );
+        assert!(matches!(&arms[0].pat, Pattern::Ctor { name_span, args, .. }
+            if *name_span == Span::new(10, 14) && args[0].span() == Span::new(15, 16)));
         assert!(
             matches!(&arms[0].body.kind, ExprKind::Ctor { name_span, .. } if *name_span == Span::new(21, 25))
         );
         assert!(
             matches!(&arms[1].pat, Pattern::Struct { name_span, fields, .. }
             if *name_span == Span::new(30, 31)
-                && fields[0].1 == Ident::new("a", Span::new(34, 35))
-                && fields[1].1 == Ident::new("b", Span::new(40, 41)))
+                && fields[0].1 == Pattern::Var(Ident::new("a", Span::new(34, 35)))
+                && fields[1].1 == Pattern::Var(Ident::new("b", Span::new(40, 41))))
         );
         assert!(
             matches!(&arms[1].body.kind, ExprKind::StructLit { name_span, .. } if *name_span == Span::new(47, 48))
@@ -1791,6 +1814,39 @@ mod tests {
             matches!(hit.map(|m| m.items), Ok(items) if matches!(&items[0],
             ModuleItem::Data(d) if d.variants[1].path.as_ref().is_some_and(|p| p.dim_name.span == Span::new(15, 16))))
         );
+    }
+
+    #[test]
+    fn parses_nested_pair_or_wildcard_and_variable_patterns() {
+        let parsed = parse_expr(
+            "match p { (a, b) | (b, a) => a, P { x: succ(_, ih), y } => y, L::C(h, L::N) => h, _ => z, (q) => q }",
+        );
+        assert!(parsed.is_ok(), "{:?}", parsed.as_ref().err());
+        let Ok(crate::Expr {
+            kind: ExprKind::Match { arms, missing, .. },
+            ..
+        }) = parsed
+        else {
+            return;
+        };
+        assert_eq!(missing, Vec::new());
+        assert!(matches!(&arms[0].pat, Pattern::Or { alts, span }
+            if alts.len() == 2 && matches!(alts[0], Pattern::Pair { .. }) && *span == Span::new(10, 25)));
+        assert!(matches!(&arms[1].pat, Pattern::Struct { fields, .. }
+            if matches!(&fields[0].1, Pattern::Succ { pred, ih: Some(ih), .. } if matches!(**pred, Pattern::Wild(_)) && ih.name == "ih")
+                && matches!(&fields[1].1, Pattern::Var(v) if v.name == "y")));
+        assert!(matches!(&arms[2].pat, Pattern::Ctor { args, .. }
+            if matches!(&args[1], Pattern::Ctor { args: inner, span, .. } if inner.is_empty() && *span == Span::new(70, 74))));
+        assert_eq!(arms[3].pat, Pattern::Wild(Span::new(82, 83)));
+        assert_eq!(
+            arms[4].pat,
+            Pattern::Var(Ident::new("q", Span::new(91, 92)))
+        );
+        assert_eq!(arms[4].pat.span(), Span::new(91, 92));
+        assert!(parse_expr("match p { ( => p }").is_err());
+        assert!(parse_expr("match p { (a, b => p }").is_err());
+        assert!(parse_expr("match p { a | => p }").is_err());
+        assert!(parse_expr("match p { P { 1 } => p }").is_err());
     }
 
     #[test]

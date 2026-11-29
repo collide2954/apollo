@@ -131,12 +131,14 @@ pub struct Expr {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pattern {
+    Wild(Span),
+    Var(Ident),
     Unit(Span),
     True(Span),
     False(Span),
     Zero(Span),
     Succ {
-        pred: Ident,
+        pred: Box<Self>,
         ih: Option<Ident>,
         span: Span,
     },
@@ -144,17 +146,44 @@ pub enum Pattern {
         type_name: String,
         ctor_name: String,
         name_span: Span,
-        binders: Vec<Ident>,
+        args: Vec<Self>,
         span: Span,
     },
     Struct {
         type_name: String,
         name_span: Span,
-        fields: Vec<(String, Ident)>,
+        fields: Vec<(String, Self)>,
+        span: Span,
+    },
+    Pair {
+        first: Box<Self>,
+        second: Box<Self>,
+        span: Span,
+    },
+    Or {
+        alts: Vec<Self>,
         span: Span,
     },
 }
 
+impl Pattern {
+    #[must_use]
+    pub const fn span(&self) -> Span {
+        match self {
+            Self::Wild(span)
+            | Self::Unit(span)
+            | Self::True(span)
+            | Self::False(span)
+            | Self::Zero(span)
+            | Self::Succ { span, .. }
+            | Self::Ctor { span, .. }
+            | Self::Struct { span, .. }
+            | Self::Pair { span, .. }
+            | Self::Or { span, .. } => *span,
+            Self::Var(ident) => ident.span,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm {
     pub pat: Pattern,
@@ -266,10 +295,16 @@ pub enum ExprKind {
     Auto,
     Hole(Option<String>),
     Block(Box<Expr>),
+    Alias {
+        name: Ident,
+        value: Box<Expr>,
+        body: Box<Expr>,
+    },
     Match {
         scrut: Box<Expr>,
         motive: Option<(Vec<Ident>, Box<Expr>)>,
         arms: Vec<MatchArm>,
+        missing: Vec<(String, String)>,
     },
     Ctor {
         type_name: String,
